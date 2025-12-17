@@ -2,169 +2,176 @@
 #include <ESPAsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 
-// Replace with your network credentials
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+const char *ssid = "Thỏ";
+const char *password = "15072005";
 
-// Define GPIO pins for DC Motor
-#define lineSensor D5
-#define motorPin1 D1
-#define motorPin2 D2
+#define MOTOR_PIN1 D1
+#define MOTOR_PIN2 D2
 #define motorSpeedPin D4
+#define LINE_SENSOR_PIN D5
 
-// Create AsyncWebServer object on port 80
+int currentSpeed = 0;
+String currentDir = "STOP";
+unsigned long lastSensorTime = 0;
+
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// Variables to save values from HTML form
-const char *PARAM_INPUT = "speed";
-
-String direction = "Stopped";  // Motor direction
-int motorSpeed = 0;           // Motor speed (0-255)
-
-// Read line sensor
-String readLineSensor() {
-  return (digitalRead(lineSensor) == HIGH) ? "black" : "white";
-}
-
-// HTML content
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>DC Motor & Sensor</title>
+  <title>ĐỘNG CƠ DC</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: sans-serif; text-align: center; margin-top: 30px; background-color: #f4f4f4; }
+    .container { max-width: 400px; margin: auto; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+    .sensor-box { padding: 15px; background: #e9ecef; border-radius: 5px; margin-bottom: 20px; }
+    #lineStatus { font-weight: bold; font-size: 1.2rem; }
+    .control-box { border-top: 2px solid #ddd; padding-top: 20px; }
+    button { padding: 15px 25px; font-size: 16px; border: none; cursor: pointer; border-radius: 5px; margin: 5px; color: white; font-weight: bold;}
+    .btn-fwd { background-color: #28a745; }
+    .btn-stop { background-color: #dc3545; }
+    .btn-rev { background-color: #ffc107; color: black; }
+    input[type=range] { width: 80%; margin: 20px 0; }
+    .speed-val { font-size: 18px; color: #007bff; font-weight: bold; }
+  </style>
 </head>
 <body>
-  <h1>DC Motor Control</h1>
-  <h2>Sensor Reading</h2>
-  <p>Line Sensor Status: <span id="line">%LINE%</span></p>
-  <h2>Motor Status</h2>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="speed">Motor Speed (0-255): </label>
-    <input type="number" name="speed" min="0" max="255" required>
-    <input type="submit" value="Set Speed">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="container">
+    <h2>Điều Khiển Động Cơ (3 Chân)</h2>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("line").innerHTML = data.line;
-          document.getElementById("direction").innerHTML = data.direction;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <div class="sensor-box">
+      <p>Trạng thái dò Line:</p>
+      <div id="lineStatus" style="color: gray;">Đang kết nối...</div>
+    </div>
+
+    <div class="control-box">
+      <h3>Điều khiển</h3>
+      <div>
+        <button class="btn-fwd" onclick="setDirection('FWD')">THUẬN</button><br>
+        <button class="btn-stop" onclick="setDirection('STOP')">DỪNG</button><br>
+        <button class="btn-rev" onclick="setDirection('REV')">NGHỊCH</button>
+      </div>
+      <p>Tốc độ: <span id="speedDisplay" class="speed-val">0</span>%</p>
+      <input type="range" id="speedSlider" min="0" max="100" value="0" oninput="updateSpeed(this.value)" onchange="sendSpeed(this.value)">
+    </div>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      var lineText = document.getElementById('lineStatus');
+      if (data.line == 0) { 
+        lineText.innerText = "⚫ PHÁT HIỆN LINE";
+        lineText.style.color = "black";
+      } else {
+        lineText.innerText = "⚪ KHÔNG CÓ LINE";
+        lineText.style.color = "#aaa";
+      }
+    }
+
+    function setDirection(dir) {
+      websocket.send("DIR:" + dir);
+    }
+    function updateSpeed(val) {
+      document.getElementById('speedDisplay').innerText = val;
+    }
+    function sendSpeed(val) {
+      websocket.send("SPD:" + val);
+    }
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Replace placeholder in HTML
-String processor(const String &var) {
-  if (var == "LINE") {
-    return readLineSensor();
-  } else if (var == "DIRECTION") {
-    return direction;
+void controlMotor() {
+  analogWrite(motorSpeedPin, currentSpeed);
+
+  if (currentDir == "STOP") {
+    digitalWrite(MOTOR_PIN1, LOW);
+    digitalWrite(MOTOR_PIN2, LOW);
+  } 
+  else if (currentDir == "FWD") {
+    digitalWrite(MOTOR_PIN1, HIGH);
+    digitalWrite(MOTOR_PIN2, LOW);
+  } 
+  else if (currentDir == "REV") {
+    digitalWrite(MOTOR_PIN1, LOW);
+    digitalWrite(MOTOR_PIN2, HIGH);
   }
-  return String();
+}
+
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      
+      if (msg.startsWith("DIR:")) {
+        currentDir = msg.substring(4);
+        controlMotor();
+      }
+      else if (msg.startsWith("SPD:")) {
+        int percent = msg.substring(4).toInt();
+        currentSpeed = map(percent, 0, 100, 0, 1023);
+        controlMotor();
+      }
+    }
+  }
 }
 
 void initWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected! IP Address: ");
+  while (WiFi.status() != WL_CONNECTED) delay(500);
   Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  // Initialize Serial Monitor
   Serial.begin(9600);
-
-  // Initialize WiFi
   initWiFi();
 
-  // Set up line sensor
-  pinMode(lineSensor, INPUT);
-
-  // Set up motor control pins
-  pinMode(motorPin1, OUTPUT);
-  pinMode(motorPin2, OUTPUT);
+  pinMode(MOTOR_PIN1, OUTPUT);
+  pinMode(MOTOR_PIN2, OUTPUT);
   pinMode(motorSpeedPin, OUTPUT);
+  pinMode(LINE_SENSOR_PIN, INPUT);
 
-  // Web server routes
+  // Trạng thái ban đầu: Dừng
+  digitalWrite(MOTOR_PIN1, LOW);
+  digitalWrite(MOTOR_PIN2, LOW);
+  analogWrite(motorSpeedPin, 0);
+
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+    request->send_P(200, "text/html", index_html);
   });
-
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"line\":\"" + readLineSensor() + "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam(PARAM_INPUT, true)) {
-      motorSpeed = request->getParam(PARAM_INPUT, true)->value().toInt();
-      Serial.print("Motor speed set to: ");
-      Serial.println(motorSpeed);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
-  // Start server
+  
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
 void loop() {
-  static String prevDirection = "";   // Previous motor direction
-  static String prevSensorStatus = ""; // Previous sensor status
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
 
-  // Read sensor status
-  String sensorStatus = readLineSensor();
-
-  // Determine motor direction based on sensor status
-  if (sensorStatus == "white" && motorSpeed > 0) {
-    direction = "Clockwise";
-    digitalWrite(motorPin1, LOW);
-    digitalWrite(motorPin2, HIGH);
-  } else if (sensorStatus == "black" && motorSpeed > 0) {
-    direction = "Counterclockwise";
-    digitalWrite(motorPin1, HIGH);
-    digitalWrite(motorPin2, LOW);
-  } else if (motorSpeed == 0) {
-    direction = "Stopped";
-    // Stop the motor
-    digitalWrite(motorPin1, LOW);
-    digitalWrite(motorPin2, LOW);
+  if (currentMillis - lastSensorTime >= 100) {
+    lastSensorTime = currentMillis;
+    int lineState = digitalRead(LINE_SENSOR_PIN);
+    String json = "{\"line\":" + String(lineState) + "}";
+    ws.textAll(json);
   }
-
-  // Update motor speed
-  analogWrite(motorSpeedPin, motorSpeed);
-
-  // Print info if sensor status or motor direction changes
-  if (sensorStatus != prevSensorStatus || direction != prevDirection) {
-    Serial.print("Sensor Status: ");
-    Serial.println(sensorStatus);
-    Serial.print("Motor Direction: ");
-    Serial.println(direction);
-    Serial.println();
-    prevSensorStatus = sensorStatus;
-    prevDirection = direction;
-  }
-
-  // Optionally, you can add delays or other logic here as needed
 }
