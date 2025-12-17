@@ -3,140 +3,163 @@
 #include <ESPAsyncWebServer.h>
 #include <Servo.h>
 
-// WiFi thông tin
 const char *ssid = "Thỏ";
 const char *password = "15072005";
 
-// Cảm biến ánh sáng và servo
 #define lightSensor A0
 #define servoPin D1
 
 Servo myServo;
-int lightValue = 0;      // Giá trị cảm biến ánh sáng
-int angleConditionMet = 0;     // Góc khi thỏa điều kiện ánh sáng
-int angleConditionNotMet = 0;  // Góc khi không thỏa điều kiện ánh sáng
+int lightValue = 0;
 
-// Tạo web server
+const int stepSize = 3;
+const int moveSpeed = 5;
+
+int targetLimit = 180;     // Góc giới hạn
+int currentAngle = 0;      // Góc hiện tại
+int currentStep = stepSize; // Hướng và độ lớn bước đi
+unsigned long lastMoveTime = 0;
+unsigned long lastSensorTime = 0;
+
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// HTML giao diện web
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Servo Control</title>
+  <title>Fast Servo</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: sans-serif; text-align: center; margin-top: 30px; background-color: #f4f4f4; }
+    .box { max-width: 400px; margin: auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+    input { padding: 10px; width: 80px; text-align: center; font-size: 16px; }
+    button { padding: 10px 20px; font-size: 16px; background-color: #dc3545; color: white; border: none; cursor: pointer; margin-left: 10px; border-radius: 4px;}
+    button:hover { background-color: #c82333; }
+    .sensor-val { font-size: 24px; font-weight: bold; color: #333; }
+  </style>
 </head>
 <body>
-  <h1>Servo Control</h1>
-  <p>Light Sensor Value: <span id="light">%LIGHT%</span></p>
-  <form id="servoForm">
-    <label for="angleMet">Angle (Condition Met): </label>
-    <input type="number" name="angleMet" min="0" max="180" required>
-    <br>
-    <label for="angleNotMet">Angle (Condition Not Met): </label>
-    <input type="number" name="angleNotMet" min="0" max="180" required>
-    <br><br>
-    <input type="submit" value="Update">
-  </form>
-  <script>
-    document.getElementById('servoForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="box">
+    <h2>ĐỘNG CƠ SERVO</h2>
+    <p>Nhập góc (0-180):</p>
+    <div>
+      <input type="number" id="angleInput" min="0" max="180">
+      <button onclick="sendAngle()">Cập nhật</button>
+    </div>
+    <p><i>Động cơ chạy: 0 ↔ <span id="limitDisp">180</span></i></p>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("light").innerHTML = data.light;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <hr>
+    
+    <h3>Cảm biến ánh sáng</h3>
+    <div class="sensor-val"><span id="val">---</span></div>
+    <div id="status">---</div>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      document.getElementById('val').innerText = data.value;
+      var st = document.getElementById('status');
+      st.innerText = data.status;
+      st.style.color = (data.status === "Tối") ? "red" : "green";
+    }
+
+    function sendAngle() {
+      var angle = document.getElementById('angleInput').value;
+      if(angle !== "" && angle >= 0 && angle <= 180) {
+        websocket.send(angle);
+        document.getElementById('limitDisp').innerText = angle;
+      } else {
+        alert("Vui lòng nhập góc từ 0 đến 180");
+      }
+    }
+
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Đọc giá trị cảm biến ánh sáng
-int readLightSensor() {
-  return analogRead(lightSensor);
-}
-
-// Xử lý HTML
-String processor(const String &var) {
-  if (var == "LIGHT") {
-    return String(lightValue);
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      int newAngle = msg.toInt();
+      if (newAngle >= 0 && newAngle <= 180) {
+        targetLimit = newAngle;
+        if (currentAngle > targetLimit) currentAngle = targetLimit; 
+      }
+    }
   }
-  return String();
 }
 
 void initWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected to WiFi! IP Address: ");
+  while (WiFi.status() != WL_CONNECTED) delay(500);
   Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  // Khởi tạo Serial Monitor
   Serial.begin(9600);
-
-  // Khởi tạo WiFi
   initWiFi();
-
-  // Khởi tạo cảm biến và servo
   pinMode(lightSensor, INPUT);
-  myServo.attach(servoPin);
-  myServo.write(0);
+  
+  // Dải xung rộng cho Servo SG90
+  myServo.attach(servoPin, 500, 2500); 
+  myServo.write(0); 
 
-  // Cấu hình Web Server
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+    request->send_P(200, "text/html", index_html);
   });
-
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"light\":\"" + String(lightValue) + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("angleMet", true) && request->hasParam("angleNotMet", true)) {
-      angleConditionMet = request->getParam("angleMet", true)->value().toInt();
-      angleConditionNotMet = request->getParam("angleNotMet", true)->value().toInt();
-      Serial.print("Updated angles: ");
-      Serial.print("Condition Met: ");
-      Serial.print(angleConditionMet);
-      Serial.print(", Condition Not Met: ");
-      Serial.println(angleConditionNotMet);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
+  
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
 void loop() {
-  // Đọc giá trị cảm biến ánh sáng
-  lightValue = readLightSensor();
-  Serial.print("Light Sensor Value:");
-  Serial.println(lightValue);
-  // Điều khiển servo dựa trên giá trị cảm biến ánh sáng
-  if (lightValue > 800) { // Điều kiện ánh sáng mạnh
-    myServo.write(angleConditionMet);
-  } else { // Điều kiện ánh sáng yếu
-    myServo.write(angleConditionNotMet);
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
+
+  // Điều khiển động cơ
+  if (currentMillis - lastMoveTime >= moveSpeed) {
+    lastMoveTime = currentMillis;
+
+    currentAngle += currentStep;
+
+    if (currentAngle >= targetLimit) {
+      currentAngle = targetLimit;
+      currentStep = -stepSize;
+    } 
+    else if (currentAngle <= 0) {
+      currentAngle = 0;
+      currentStep = stepSize;
+    }
+
+    myServo.write(currentAngle);
   }
-  delay(500);
-  myServo.write(0);
-  delay(500);
+
+  // Điều khiển cảm biến
+  if (currentMillis - lastSensorTime >= 200) {
+    lastSensorTime = currentMillis;
+    lightValue = analogRead(lightSensor);
+    String st = (lightValue > 870) ? "Tối" : "Sáng";
+    String json = "{\"value\":" + String(lightValue) + ",\"status\":\"" + st + "\"}";
+    ws.textAll(json);
+  }
 }
