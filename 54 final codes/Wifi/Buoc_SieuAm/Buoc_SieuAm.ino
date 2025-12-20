@@ -3,159 +3,241 @@
 #include <ESPAsyncWebServer.h>
 #include <Stepper.h>
 
-// Thông tin WiFi
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+const char *ssid = "Thỏ";
+const char *password = "15072005";
 
-// Định nghĩa chân cho cảm biến siêu âm và động cơ bước
-const int trigPin = D5;  // Chân trigger
-const int echoPin = D6;  // Chân echo
+#define TRIG_PIN D5 
+#define ECHO_PIN D6
+
 #define IN1 D1
 #define IN2 D2
 #define IN3 D3
 #define IN4 D4
 
-const int stepperRevolution = 2048; // Số bước trong một vòng quay
+const int stepperRevolution = 2048; 
 Stepper myStepper(stepperRevolution, IN1, IN3, IN2, IN4);
 
-// Tạo web server
+bool isRunning = false;          
+int targetStepsPerCycle = 0;     
+int currentStepCount = 0;        
+int motorDirection = 1;          
+
+bool isWaiting = false;          
+unsigned long lastCycleTime = 0; 
+const int cycleDelay = 1000;     // Nghỉ 1 giây
+
+unsigned long lastSensorTime = 0;
+
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// Các biến để lưu giá trị
-int steps = 0;  // Số bước động cơ quay
-String direction = "Stopped";  // Chiều quay ban đầu là dừng
-
-// Đọc giá trị từ cảm biến siêu âm
-long readDistance() {
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
-
-  long duration = pulseIn(echoPin, HIGH);  // Đọc thời gian
-  long distance = duration * 0.034 / 2;   // Tính khoảng cách
-  return distance;
-}
-
-// HTML giao diện web
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Stepper Motor Control</title>
+  <title>Ultrasonic Stepper UI</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin-top: 30px; background-color: #f7f9fc; }
+    .card { max-width: 400px; margin: auto; background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+    h2 { color: #333; margin-bottom: 20px; }
+    
+    /* Phần cảm biến */
+    .sensor-box { background-color: #e3f2fd; padding: 15px; border-radius: 8px; margin-bottom: 20px; }
+    .val-text { font-size: 28px; font-weight: bold; color: #1976d2; }
+    .status-text { font-size: 18px; font-weight: bold; margin-top: 5px; display: block; }
+    
+    /* Phần điều khiển */
+    input { padding: 12px; font-size: 16px; width: 60%; text-align: center; border: 1px solid #ccc; border-radius: 6px; margin-bottom: 10px; }
+    
+    .btn-group { margin-top: 15px; }
+    button { padding: 12px 25px; font-size: 16px; border: none; cursor: pointer; border-radius: 6px; color: white; font-weight: bold; width: 45%; transition: 0.3s; }
+    .btn-start { background-color: #28a745; }
+    .btn-start:hover { background-color: #218838; }
+    .btn-stop { background-color: #dc3545; }
+    .btn-stop:hover { background-color: #c82333; }
+    
+    .note { font-size: 13px; color: #666; margin-top: 5px; }
+    .footer-status { margin-top: 20px; font-style: italic; color: #555; }
+  </style>
 </head>
 <body>
-  <h1>Stepper Motor Control</h1>
-  <p>Distance from sensor: <span id="distance">%DISTANCE%</span> cm</p>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="steps">Number of steps (0-360): </label>
-    <input type="number" name="steps" min="0" max="360" required>
-    <input type="submit" value="GO!">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="card">
+    <h2>Điều Khiển & Đo Khoảng Cách</h2>
+    
+    <div class="sensor-box">
+      <div>Khoảng cách đo được</div>
+      <div id="distVal" class="val-text">--- cm</div>
+      <span id="distStatus" class="status-text">---</span>
+    </div>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("distance").innerHTML = data.distance;
-          document.getElementById("direction").innerHTML = data.direction;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <hr style="border: 0; border-top: 1px solid #eee; margin: 20px 0;">
+
+    <label style="font-weight:bold;">Nhập góc quay (Độ):</label><br>
+    <input type="number" id="angleInput" placeholder="VD: 90 hoặc -90">
+    <div class="note">Số Dương (+) = Quay Thuận<br>Số Âm (-) = Quay Nghịch</div>
+
+    <div class="btn-group">
+      <button class="btn-start" onclick="sendCommand()">BẮT ĐẦU</button>
+      <button class="btn-stop" onclick="stopCommand()">DỪNG LẠI</button>
+    </div>
+    
+    <p class="footer-status" id="systemStatus">Trạng thái: Đang chờ lệnh...</p>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      
+      // 1. Cập nhật cảm biến siêu âm
+      if(data.dist !== undefined) {
+        document.getElementById('distVal').innerText = data.dist + " cm";
+        
+        var statusEl = document.getElementById('distStatus');
+        if (data.dist < 10) {
+          statusEl.innerText = "QUÁ GẦN";
+          statusEl.style.color = "#d32f2f"; // Đỏ
+        } else if(data.dist > 20) {
+          statusEl.innerText = "QUÁ XA";
+          statusEl.style.color = "#d32f2f"; // Đỏ
+        } else {
+          statusEl.innerText = "BÌNH THƯỜNG";
+          statusEl.style.color = "#388e3c"; // Xanh
+        }
+      }
+      
+      // 2. Cập nhật thông báo hệ thống
+      if(data.msg !== undefined) {
+        document.getElementById('systemStatus').innerText = data.msg;
+      }
+    }
+
+    function sendCommand() {
+      var angle = document.getElementById('angleInput').value;
+      if(angle && angle != 0) {
+        websocket.send(angle); 
+      } else {
+        alert("Vui lòng nhập góc khác 0");
+      }
+    }
+
+    function stopCommand() {
+      websocket.send("STOP");
+    }
+
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "DISTANCE") {
-    return String(readDistance());  // Hiển thị giá trị khoảng cách
-  } else if (var == "DIRECTION") {
-    return direction;  // Hiển thị chiều quay của động cơ
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      
+      if (msg == "STOP") {
+        isRunning = false;
+        ws.textAll("{\"msg\":\"Đã dừng động cơ\"}");
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      } 
+      else {
+        int inputAngle = msg.toInt();
+        if (inputAngle != 0) {
+          motorDirection = (inputAngle > 0) ? 1 : -1;
+          targetStepsPerCycle = map(abs(inputAngle), 0, 360, 0, stepperRevolution);
+          isRunning = true;
+          isWaiting = false;
+          currentStepCount = 0;
+          String dirText = (inputAngle > 0) ? "Thuận" : "Nghịch";
+          ws.textAll("{\"msg\":\"Đang quay " + dirText + " " + String(abs(inputAngle)) + " độ...\"}");
+        }
+      }
+    }
   }
-  return String();
-}
-
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected! IP Address: ");
-  Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  // Khởi tạo Serial Monitor
   Serial.begin(9600);
+  
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  
+  myStepper.setSpeed(12);
 
-  // Khởi tạo kết nối WiFi
-  initWiFi();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+  Serial.println(WiFi.localIP());
 
-  // Khởi tạo chân cho cảm biến siêu âm
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-
-  // Cấu hình động cơ bước
-  myStepper.setSpeed(5);
-
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", index_html);
   });
 
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"distance\":\"" + String(readDistance()) + "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("steps", true)) {
-      steps = request->getParam("steps", true)->value().toInt();
-      Serial.print("Number of steps set to: ");
-      Serial.println(steps);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
 void loop() {
-  long distance = readDistance();  // Đọc khoảng cách từ cảm biến siêu âm
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
 
-  // Điều chỉnh chiều quay của động cơ dựa trên khoảng cách
-  if (distance > 20) {
-    direction = "Clockwise";  // Quay thuận nếu khoảng cách trên 20cm
-  } else {
-    direction = "Counterclockwise";  // Quay ngược nếu khoảng cách dưới 20cm
-  }
+  if (isRunning) {
+    if (isWaiting) {
+      if (currentMillis - lastCycleTime >= cycleDelay) {
+        isWaiting = false;      
+        currentStepCount = 0;   
+      }
+    } 
+    else {
+      int stepChunk = 4; 
+      if (currentStepCount + stepChunk > targetStepsPerCycle) {
+        stepChunk = targetStepsPerCycle - currentStepCount;
+      }
 
-  // Quay động cơ nếu có số bước
-  if (steps > 0) {
-    int totalSteps = map(steps, 0, 360, 0, stepperRevolution);
-    for (int i = 0; i < totalSteps; i++) {
-        myStepper.step(direction == "Clockwise" ? 1 : -1);
-        yield();  // Nhường CPU cho các tác vụ khác
-        ESP.wdtFeed();
+      if (stepChunk > 0) {
+        myStepper.step(motorDirection * stepChunk);
+        currentStepCount += stepChunk;
+      } else {
+        isWaiting = true;
+        lastCycleTime = currentMillis;
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      }
     }
   }
-  
-  delay(500);  // Thêm một chút độ trễ để tránh quá tải
+
+  if (currentMillis - lastSensorTime >= 200) {
+    lastSensorTime = currentMillis;
+    
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+    
+    long duration = pulseIn(ECHO_PIN, HIGH);
+    
+    int distance = duration * 0.034 / 2;
+    
+    String json = "{\"dist\":" + String(distance) + "}";
+    ws.textAll(json);
+  }
 }

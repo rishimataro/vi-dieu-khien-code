@@ -3,163 +3,232 @@
 #include <ESPAsyncWebServer.h>
 #include <Stepper.h>
 
-// Thông tin WiFi
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+const char *ssid = "Thỏ";
+const char *password = "15072005";
 
-// Định nghĩa chân cho động cơ bước và cảm biến ánh sáng
 #define lightSensor A0
+
 #define IN1 D1
 #define IN2 D2
 #define IN3 D3
 #define IN4 D4
 
-// Các biến cho động cơ bước
-const int stepperRevolution = 2048; // Số bước trong một vòng quay
+const int stepperRevolution = 2048;
 Stepper myStepper(stepperRevolution, IN1, IN3, IN2, IN4);
 
-// Thông số và trạng thái của động cơ
-int steps = 0;
-String direction = "Stopped";  // Chiều quay ban đầu là dừng
+bool isRunning = false;          // Đang bật hay tắt
+int targetStepsPerCycle = 0;     // Số bước cần quay mỗi đợt
+int currentStepCount = 0;        // Đếm bước đã quay
+int motorDirection = 1;          // 1: Thuận, -1: Nghịch
 
-// Tạo web server
+bool isWaiting = false;          // Đang trong thời gian nghỉ
+unsigned long lastCycleTime = 0; // Mốc thời gian bắt đầu nghỉ
+const int cycleDelay = 1000;     // Thời gian nghỉ (1 giây)
+
+unsigned long lastSensorTime = 0;
+
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// Đọc giá trị từ cảm biến ánh sáng (LDR)
-int readLightSensor() {
-  return analogRead(lightSensor);  // Đọc giá trị từ cảm biến ánh sáng
-}
-
-// HTML giao diện web
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Stepper Motor Control</title>
+  <title>Stepper Control UI</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8"> <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin-top: 30px; background-color: #f7f9fc; }
+    .card { max-width: 400px; margin: auto; background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+    h2 { color: #333; margin-bottom: 20px; }
+    
+    /* Phần cảm biến */
+    .sensor-box { background-color: #e3f2fd; padding: 15px; border-radius: 8px; margin-bottom: 20px; }
+    .val-text { font-size: 28px; font-weight: bold; color: #1976d2; }
+    .status-text { font-size: 18px; font-weight: bold; margin-top: 5px; display: block; }
+    
+    /* Phần điều khiển */
+    input { padding: 12px; font-size: 16px; width: 60%; text-align: center; border: 1px solid #ccc; border-radius: 6px; margin-bottom: 10px; }
+    
+    .btn-group { margin-top: 15px; }
+    button { padding: 12px 25px; font-size: 16px; border: none; cursor: pointer; border-radius: 6px; color: white; font-weight: bold; width: 45%; transition: 0.3s; }
+    .btn-start { background-color: #28a745; }
+    .btn-start:hover { background-color: #218838; }
+    .btn-stop { background-color: #dc3545; }
+    .btn-stop:hover { background-color: #c82333; }
+    
+    .note { font-size: 13px; color: #666; margin-top: 5px; }
+    .footer-status { margin-top: 20px; font-style: italic; color: #555; }
+  </style>
 </head>
 <body>
-  <h1>Stepper Motor Control</h1>
-  <p>Light Sensor Value: <span id="light">%LIGHT%</span></p>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="steps">Number of steps (0-360): </label>
-    <input type="number" name="steps" min="0" max="360" required>
-    <input type="submit" value="GO!">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="card">
+    <h2>Điều Khiển Động Cơ Bước</h2>
+    
+    <div class="sensor-box">
+      <div>Giá trị ánh sáng</div>
+      <div id="lightVal" class="val-text">---</div>
+      <span id="lightStatus" class="status-text">---</span>
+    </div>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("light").innerHTML = data.light;
-          document.getElementById("direction").innerHTML = data.direction;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <hr style="border: 0; border-top: 1px solid #eee; margin: 20px 0;">
+
+    <label style="font-weight:bold;">Nhập góc quay (Độ):</label><br>
+    <input type="number" id="angleInput" placeholder="VD: 90 hoặc -90">
+    <div class="note">Số Dương (+) = Quay Thuận<br>Số Âm (-) = Quay Nghịch</div>
+
+    <div class="btn-group">
+      <button class="btn-start" onclick="sendCommand()">BẮT ĐẦU</button>
+      <button class="btn-stop" onclick="stopCommand()">DỪNG LẠI</button>
+    </div>
+    
+    <p class="footer-status" id="systemStatus">Trạng thái: Đang chờ lệnh...</p>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      
+      // 1. Cập nhật cảm biến
+      if(data.val !== undefined) {
+        document.getElementById('lightVal').innerText = data.val;
+        
+        var statusEl = document.getElementById('lightStatus');
+        if (data.val > 200) {
+          statusEl.innerText = "Trạng thái: TỐI";
+          statusEl.style.color = "#d32f2f";
+        } else {
+          statusEl.innerText = "Trạng thái: SÁNG";
+          statusEl.style.color = "#388e3c";
+        }
+      }
+      
+      // 2. Cập nhật thông báo hệ thống
+      if(data.msg !== undefined) {
+        document.getElementById('systemStatus').innerText = data.msg;
+      }
+    }
+
+    function sendCommand() {
+      var angle = document.getElementById('angleInput').value;
+      if(angle && angle != 0) {
+        websocket.send(angle);
+      } else {
+        alert("Vui lòng nhập góc khác 0");
+      }
+    }
+
+    function stopCommand() {
+      websocket.send("STOP");
+    }
+
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "LIGHT") {
-    return String(readLightSensor());  // Hiển thị giá trị cảm biến ánh sáng
-  } else if (var == "DIRECTION") {
-    return direction;  // Hiển thị chiều quay của động cơ
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      
+      if (msg == "STOP") {
+        isRunning = false;
+        ws.textAll("{\"msg\":\"Đã dừng động cơ\"}");
+        // Ngắt điện động cơ
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      } 
+      else {
+        int inputAngle = msg.toInt();
+        
+        if (inputAngle != 0) {
+          motorDirection = (inputAngle > 0) ? 1 : -1;
+          
+          targetStepsPerCycle = map(abs(inputAngle), 0, 360, 0, stepperRevolution);
+          
+          isRunning = true;
+          isWaiting = false;
+          currentStepCount = 0;
+          
+          String dirText = (inputAngle > 0) ? "Thuận" : "Nghịch";
+          ws.textAll("{\"msg\":\"Đang quay " + dirText + " " + String(abs(inputAngle)) + " độ...\"}");
+        }
+      }
+    }
   }
-  return String();
-}
-
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected to WiFi! IP Address: ");
-  Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  // Khởi tạo Serial Monitor
   Serial.begin(9600);
-
-  // Khởi tạo kết nối WiFi
-  initWiFi();
-
-  // Khởi tạo chân cảm biến ánh sáng
   pinMode(lightSensor, INPUT);
+  
+  myStepper.setSpeed(12);
 
-  // Cấu hình động cơ bước
-  myStepper.setSpeed(10);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+  Serial.println(WiFi.localIP());
 
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", index_html);
   });
 
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"light\":\"" + String(readLightSensor()) + "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("steps", true)) {
-      steps = request->getParam("steps", true)->value().toInt();
-      Serial.print("Number of steps set to: ");
-      Serial.println(steps);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
 void loop() {
-  static String prevDirection = "";   // Lưu chiều quay trước đó
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
 
-  // Đọc giá trị cảm biến ánh sáng
-  int lightValue = readLightSensor();
-  
-  // Điều chỉnh chiều quay của động cơ dựa trên giá trị cảm biến ánh sáng
-  if (lightValue > 800) {
-    direction = "Counterclockwise";  // Quay ngược khi ánh sáng yếu
-  } else {
-    direction = "Clockwise";         // Quay thuận khi ánh sáng mạnh
-  }
+  if (isRunning) {
+    if (isWaiting) {
+      if (currentMillis - lastCycleTime >= cycleDelay) {
+        isWaiting = false;      // Hết giờ nghỉ
+        currentStepCount = 0;   // Reset bộ đếm để quay vòng mới
+      }
+    } 
+    else {
+      int stepChunk = 4; 
+      
+      if (currentStepCount + stepChunk > targetStepsPerCycle) {
+        stepChunk = targetStepsPerCycle - currentStepCount;
+      }
 
-  // In thông tin thay đổi nếu có
-  if (direction != prevDirection) {
-    prevDirection = direction;
-    Serial.print("Light Sensor Value: ");
-    Serial.println(lightValue);
-    Serial.print("Motor Direction: ");
-    Serial.println(direction);
-    Serial.println();
-  }
-
-  // Xử lý chuyển động của động cơ
-  if (steps > 0) {
-    int totalSteps = map(steps, 0, 360, 0, stepperRevolution);
-    for (int i = 0; i < totalSteps; i++) {
-        myStepper.step(direction == "Clockwise" ? 1 : -1);
-        yield();  // Nhường CPU cho các tác vụ khác
-        ESP.wdtFeed();
+      if (stepChunk > 0) {
+        myStepper.step(motorDirection * stepChunk);
+        currentStepCount += stepChunk;
+      } else {
+        isWaiting = true;
+        lastCycleTime = currentMillis;
+        
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      }
     }
   }
-  
-  delay(500);  // Thêm một chút độ trễ để tránh quá tải
+
+  if (currentMillis - lastSensorTime >= 200) {
+    lastSensorTime = currentMillis;
+    int val = analogRead(lightSensor);
+    
+    String json = "{\"val\":" + String(val) + "}";
+    ws.textAll(json);
+  }
 }
