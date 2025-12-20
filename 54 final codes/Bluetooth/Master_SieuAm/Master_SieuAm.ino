@@ -34,7 +34,7 @@ void loop() {
 
   Serial.print(distance);
   Serial.println("cm"); 
-  if (distance < 20) {    
+  if (distance > 10 && distance < 20) {    
     Serial.println("YES");
     BTSerial.write("1");
   }
@@ -42,5 +42,9 @@ void loop() {
     Serial.println("NO");
     BTSerial.write("0");
   } 
-  delay(2000);
+  delay(2000); //dc_speed:1000
 }
+
+// trigPin = 7;
+// echoPin = 6;
+// Không OUT

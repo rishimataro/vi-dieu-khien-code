@@ -34,3 +34,8 @@ void loop(){
   }
   delay(2000);
 }
+
+// X=A1
+// Y=A2
+// SW=3
+//X qua phải y xuống , z bấm là 1 quay cùng chiều kim đồng hồ, còn lại ngược chiều kim đồng hồ

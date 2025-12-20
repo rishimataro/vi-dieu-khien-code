@@ -20,7 +20,7 @@ void setup() {
 void loop() {
   val = analogRead(LIGHT);
   Serial.println(val);
-  if (val > 700) {    
+  if (val > 600) {    
     Serial.println("YES");
     BTSerial.write("1");
     delay(2000);
@@ -31,3 +31,5 @@ void loop() {
     delay(2000);
   }
 }
+
+// A0=A0

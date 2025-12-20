@@ -15,7 +15,7 @@ void loop() {
   val = analogRead(GasPin); // Đọc giá trị cảm biến khí
   Serial.println(val);      // Hiển thị giá trị trên Serial Monitor
 
-  if (val > 120) {
+  if (val > 300) {
     Serial.println("Sending: 1");
     BTSerial.write('1'); // Gửi ký tự '1' qua Bluetooth
   } else {

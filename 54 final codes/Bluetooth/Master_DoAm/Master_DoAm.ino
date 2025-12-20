@@ -30,7 +30,7 @@ void loop() {
   Serial.println(humi);
   Serial.print("Temperature: ");
   Serial.println(temp);
-  if (humi > 90 && temp > 29) {    
+  if (humi > 90 && temp > 29) { //doi dieu kien   
       Serial.println("YES");
       BTSerial.write("1");
       delay(2000);
@@ -39,7 +39,7 @@ void loop() {
       Serial.println("NO");
       BTSerial.write("0");
       delay(2000);
-    } 
+    }
   if (BTSerial.available())
   {
     Serial.write(BTSerial.read());

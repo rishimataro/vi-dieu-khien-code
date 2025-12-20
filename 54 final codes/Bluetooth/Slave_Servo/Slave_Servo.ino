@@ -3,7 +3,7 @@
 // The default baud rate for AT mode is 38400
 #include <SoftwareSerial.h>
 #include <Servo.h> 
-#define Servo_PWM 6 
+#define Servo_PWM 9 
 SoftwareSerial BTSerial(10, 11); // RX | TX
 // Connect the HC-05 TX to Arduino pin 10
 // Connect the HC-05 RX to Arduino pin 11
@@ -45,3 +45,6 @@ void loop() {
     BTSerial.write(Serial.read());
   }
 }
+// đỏ: vcc
+// nâu: gnd
+// cam 9
