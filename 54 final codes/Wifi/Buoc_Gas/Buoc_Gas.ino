@@ -3,173 +3,239 @@
 #include <ESPAsyncWebServer.h>
 #include <Stepper.h>
 
-// Thông tin WiFi
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+const char *ssid = "Thỏ";
+const char *password = "15072005";
 
-// Định nghĩa chân cho cảm biến khí gas và động cơ bước
-#define gasSensor A0
+#define GAS_PIN A0 
+
 #define IN1 D1
 #define IN2 D2
 #define IN3 D3
 #define IN4 D4
 
-// Các biến cho động cơ bước
-const int stepperRevolution = 2048; // Số bước trong một vòng quay
+const int stepperRevolution = 2048; 
 Stepper myStepper(stepperRevolution, IN1, IN3, IN2, IN4);
 
-// Thông số và trạng thái của động cơ
-int steps = 0;
-String direction = "Stopped";  // Chiều quay ban đầu là dừng
+bool isRunning = false;          
+int targetStepsPerCycle = 0;     
+int currentStepCount = 0;        
+int motorDirection = 1;          
 
-// Tạo web server
+bool isWaiting = false;          
+unsigned long lastCycleTime = 0; 
+const int cycleDelay = 1000;     // Nghỉ 1 giây
+
+unsigned long lastSensorTime = 0;
+
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// Đọc giá trị từ cảm biến khí gas
-int readGasSensor() {
-  return analogRead(gasSensor);  // Đọc giá trị từ cảm biến khí gas
-}
-
-// HTML giao diện web
+/* ================= GIAO DIỆN WEB (HTML) ================= */
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Stepper Motor Control</title>
+  <title>Gas Sensor Stepper UI</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin-top: 30px; background-color: #f7f9fc; }
+    .card { max-width: 400px; margin: auto; background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+    h2 { color: #333; margin-bottom: 20px; }
+    
+    /* Phần hiển thị Gas */
+    .sensor-box { 
+      padding: 20px; 
+      border-radius: 8px; 
+      margin-bottom: 20px; 
+      background-color: #eee;
+      transition: 0.3s;
+    }
+    .val-text { font-size: 36px; font-weight: bold; color: #333; }
+    .status-text { font-size: 20px; font-weight: bold; margin-top: 5px; display: block; }
+    
+    /* Phần điều khiển */
+    input { padding: 12px; font-size: 16px; width: 60%; text-align: center; border: 1px solid #ccc; border-radius: 6px; margin-bottom: 10px; }
+    
+    .btn-group { margin-top: 15px; }
+    button { padding: 12px 25px; font-size: 16px; border: none; cursor: pointer; border-radius: 6px; color: white; font-weight: bold; width: 45%; transition: 0.3s; }
+    .btn-start { background-color: #28a745; }
+    .btn-stop { background-color: #dc3545; }
+    
+    .note { font-size: 13px; color: #666; margin-top: 5px; }
+    .footer-status { margin-top: 20px; font-style: italic; color: #555; }
+  </style>
 </head>
 <body>
-  <h1>Stepper Motor Control</h1>
-  <p>Gas Sensor Value: <span id="gas">%GAS%</span></p>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="steps">Number of steps (0-360): </label>
-    <input type="number" name="steps" min="0" max="360" required>
-    <input type="submit" value="GO!">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="card">
+    <h2>Cảnh Báo Gas & Động Cơ</h2>
+    
+    <div id="gasBox" class="sensor-box">
+      <div>Nồng độ khí Gas</div>
+      <div id="gasVal" class="val-text">---</div>
+      <span id="gasStatus" class="status-text">Đang kết nối...</span>
+    </div>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("gas").innerHTML = data.gas;
-          document.getElementById("direction").innerHTML = data.direction;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <hr style="border: 0; border-top: 1px solid #eee; margin: 20px 0;">
+
+    <label style="font-weight:bold;">Nhập góc quay (Độ):</label><br>
+    <input type="number" id="angleInput" placeholder="VD: 90 hoặc -90">
+    <div class="note">Số Dương (+) = Quay Thuận<br>Số Âm (-) = Quay Nghịch</div>
+
+    <div class="btn-group">
+      <button class="btn-start" onclick="sendCommand()">BẮT ĐẦU</button>
+      <button class="btn-stop" onclick="stopCommand()">DỪNG LẠI</button>
+    </div>
+    
+    <p class="footer-status" id="systemStatus">Trạng thái: Đang chờ lệnh...</p>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      
+      // 1. Cập nhật trạng thái Gas
+      if(data.gas !== undefined) {
+        var val = data.gas;
+        document.getElementById('gasVal').innerText = val;
+        var box = document.getElementById('gasBox');
+        var st = document.getElementById('gasStatus');
+        
+        if (val < 300) {
+          // An toàn
+          box.style.backgroundColor = "#d4edda"; // Xanh nhạt
+          st.innerText = "Trạng thái: AN TOÀN";
+          st.style.color = "#155724";
+        } else {
+          // Nguy hiểm
+          box.style.backgroundColor = "#f8d7da"; // Đỏ nhạt
+          st.innerText = "TRẠNG THÁI: RÒ RỈ KHÍ";
+          st.style.color = "#721c24";
+        }
+      }
+      
+      // 2. Cập nhật thông báo hệ thống
+      if(data.msg !== undefined) {
+        document.getElementById('systemStatus').innerText = data.msg;
+      }
+    }
+
+    function sendCommand() {
+      var angle = document.getElementById('angleInput').value;
+      if(angle && angle != 0) {
+        websocket.send(angle); 
+      } else {
+        alert("Vui lòng nhập góc khác 0");
+      }
+    }
+
+    function stopCommand() {
+      websocket.send("STOP");
+    }
+
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "GAS") {
-    return String(readGasSensor());  // Hiển thị giá trị cảm biến khí gas
-  } else if (var == "DIRECTION") {
-    return direction;  // Hiển thị chiều quay của động cơ
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      
+      if (msg == "STOP") {
+        isRunning = false;
+        ws.textAll("{\"msg\":\"Đã dừng động cơ\"}");
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      } 
+      else {
+        int inputAngle = msg.toInt();
+        if (inputAngle != 0) {
+          motorDirection = (inputAngle > 0) ? 1 : -1;
+          targetStepsPerCycle = map(abs(inputAngle), 0, 360, 0, stepperRevolution);
+          isRunning = true;
+          isWaiting = false;
+          currentStepCount = 0;
+          String dirText = (inputAngle > 0) ? "Thuận" : "Nghịch";
+          ws.textAll("{\"msg\":\"Đang quay " + dirText + " " + String(abs(inputAngle)) + " độ...\"}");
+        }
+      }
+    }
   }
-  return String();
-}
-
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected to WiFi! IP Address: ");
-  Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  // Khởi tạo Serial Monitor
   Serial.begin(9600);
+  
+  pinMode(GAS_PIN, INPUT);
+  
+  myStepper.setSpeed(12);
 
-  // Khởi tạo kết nối WiFi
-  initWiFi();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+  Serial.println(WiFi.localIP());
 
-  // Khởi tạo chân cảm biến khí gas
-  pinMode(gasSensor, INPUT);
-
-  // Cấu hình động cơ bước
-  myStepper.setSpeed(10);
-
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", index_html);
   });
 
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"gas\":\"" + String(readGasSensor()) + "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("steps", true)) {
-      steps = request->getParam("steps", true)->value().toInt();
-      Serial.print("Number of steps set to: ");
-      Serial.println(steps);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
 void loop() {
-  static unsigned long lastGasRead = 0;
-  const unsigned long motorInterval = 10;  // Khoảng thời gian giữa các bước động cơ (ms)
-  const unsigned long gasInterval = 500;  // Khoảng thời gian đọc cảm biến khí gas (ms)
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
 
-  static int currentStep = 0;        // Current step count
-  static String prevDirection = "";   // Lưu chiều quay trước đó
+  if (isRunning) {
+    if (isWaiting) {
+      if (currentMillis - lastCycleTime >= cycleDelay) {
+        isWaiting = false;      
+        currentStepCount = 0;   
+      }
+    } 
+    else {
+      int stepChunk = 4; 
+      if (currentStepCount + stepChunk > targetStepsPerCycle) {
+        stepChunk = targetStepsPerCycle - currentStepCount;
+      }
 
-  // Đọc giá trị cảm biến khí gas theo chu kỳ
-  if (millis() - lastGasRead >= gasInterval) {
-    lastGasRead = millis();
-    int gasValue = readGasSensor();
-    
-    // Điều chỉnh chiều quay của động cơ dựa trên giá trị cảm biến khí gas
-    if (gasValue > 200) {
-      direction = "Counterclockwise";  // Quay ngược khi giá trị khí gas cao
-    } else {
-      direction = "Clockwise";         // Quay thuận khi giá trị khí gas thấp hoặc bằng 700
-    }
-
-    // In thông tin thay đổi nếu có
-    if (direction != prevDirection) {
-      prevDirection = direction;
-      Serial.print("Gas Sensor Value: ");
-      Serial.println(gasValue);
-      Serial.print("Motor Direction: ");
-      Serial.println(direction);
-      Serial.println();
-      currentStep = 0;
+      if (stepChunk > 0) {
+        myStepper.step(motorDirection * stepChunk);
+        currentStepCount += stepChunk;
+      } else {
+        isWaiting = true;
+        lastCycleTime = currentMillis;
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      }
     }
   }
 
-  if (steps > 0) {
-      int totalSteps = map(steps, 0, 360, 0, stepperRevolution);
-      if (currentStep < totalSteps) {
-        myStepper.step(direction == "Clockwise" ? 1 : -1);
-        ESP.wdtFeed();  // Feed watchdog để tránh reset
-        currentStep++;
-      } else {
-        currentStep = 0;  // Reset step count after completing a full rotation
-        delay(500);
-      }
+  if (currentMillis - lastSensorTime >= 200) {
+    lastSensorTime = currentMillis;
+    
+    int gasVal = analogRead(GAS_PIN);
+    
+    String json = "{\"gas\":" + String(gasVal) + "}";
+    ws.textAll(json);
   }
 }
-

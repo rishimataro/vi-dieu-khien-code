@@ -3,191 +3,255 @@
 #include <ESPAsyncWebServer.h>
 #include <Stepper.h>
 
-// Thông tin WiFi
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+const char *ssid = "Thỏ";
+const char *password = "15072005";
 
-// Định nghĩa chân cho cảm biến joystick và động cơ bước
-#define X_PIN A0  // Chân X của joystick
-#define KEY_PIN D5 // Chân KEY (nút nhấn)
+#define JOY_X_PIN A0   // Đọc trục X (Analog)
+#define JOY_SW_PIN D5  // Đọc nút nhấn (Digital)
 
 #define IN1 D1
 #define IN2 D2
 #define IN3 D3
 #define IN4 D4
 
-// Các biến cho động cơ bước
-const int stepperRevolution = 2048; // Số bước trong một vòng quay
+const int stepperRevolution = 2048; 
 Stepper myStepper(stepperRevolution, IN1, IN3, IN2, IN4);
 
-// Thông số và trạng thái của động cơ
-int steps = 0;
-String direction = "Stopped";  // Chiều quay ban đầu là dừng
+bool isRunning = false;          
+int targetStepsPerCycle = 0;     
+int currentStepCount = 0;        
+int motorDirection = 1;          
 
-// Tạo web server
+bool isWaiting = false;          
+unsigned long lastCycleTime = 0; 
+const int cycleDelay = 1000;     // Nghỉ 1 giây
+
+unsigned long lastSensorTime = 0;
+
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// Đọc giá trị từ cảm biến joystick
-int readX() {
-  return analogRead(X_PIN);  // Đọc giá trị từ chân X
-}
-
-bool readKey() {
-  return digitalRead(KEY_PIN) == LOW;  // Kiểm tra xem nút có được nhấn hay không (nút nhấn là LOW)
-}
-
-// HTML giao diện web
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Stepper Motor Control</title>
+  <title>Joystick Stepper UI</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin-top: 30px; background-color: #f7f9fc; }
+    .card { max-width: 400px; margin: auto; background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+    h2 { color: #333; margin-bottom: 20px; }
+    
+    /* Phần hiển thị Joystick */
+    .sensor-box { 
+      background-color: #f1f1f1;
+      padding: 15px; 
+      border-radius: 8px; 
+      margin-bottom: 20px; 
+      text-align: left;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .label { font-weight: bold; color: #555; }
+    .value { font-weight: bold; font-size: 18px; color: #007bff; }
+    
+    /* Thanh hiển thị trục X */
+    .progress-bg { width: 100%; background-color: #ddd; height: 10px; border-radius: 5px; overflow: hidden; }
+    .progress-bar { height: 100%; background-color: #007bff; width: 50%; transition: 0.2s; }
+
+    /* Trạng thái nút nhấn */
+    .btn-status { padding: 5px 10px; border-radius: 4px; color: white; font-size: 14px; font-weight: bold; }
+    
+    /* Phần điều khiển động cơ */
+    input { padding: 12px; font-size: 16px; width: 60%; text-align: center; border: 1px solid #ccc; border-radius: 6px; margin-bottom: 10px; }
+    .btn-group { margin-top: 15px; }
+    button { padding: 12px 25px; font-size: 16px; border: none; cursor: pointer; border-radius: 6px; color: white; font-weight: bold; width: 45%; transition: 0.3s; }
+    .btn-start { background-color: #28a745; }
+    .btn-stop { background-color: #dc3545; }
+    .footer-status { margin-top: 20px; font-style: italic; color: #555; }
+  </style>
 </head>
 <body>
-  <h1>Stepper Motor Control</h1>
-  <p>Joystick X Value: <span id="x">%X%</span></p>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="steps">Number of steps (0-360): </label>
-    <input type="number" name="steps" min="0" max="360" required>
-    <input type="submit" value="GO!">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="card">
+    <h2>Joystick Monitor</h2>
+    
+    <div class="sensor-box">
+      <div class="row">
+        <span class="label">Trục X (Analog):</span>
+        <span id="xVal" class="value">---</span>
+      </div>
+      <div class="progress-bg">
+        <div id="xBar" class="progress-bar"></div>
+      </div>
+      <br>
+      <div class="row">
+        <span class="label">Nút nhấn (SW):</span>
+        <span id="swStatus" class="btn-status" style="background-color: gray;">---</span>
+      </div>
+    </div>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("x").innerHTML = data.x;
-          document.getElementById("direction").innerHTML = data.direction;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <hr style="border: 0; border-top: 1px solid #eee; margin: 20px 0;">
+
+    <label style="font-weight:bold;">Nhập góc quay (Độ):</label><br>
+    <input type="number" id="angleInput" placeholder="VD: 90 hoặc -90">
+    <div style="font-size: 12px; color: #666; margin-top: 5px;">Số Dương (+) = Quay Thuận<br>Số Âm (-) = Quay Nghịch</div>
+
+    <div class="btn-group">
+      <button class="btn-start" onclick="sendCommand()">BẮT ĐẦU</button>
+      <button class="btn-stop" onclick="stopCommand()">DỪNG LẠI</button>
+    </div>
+    
+    <p class="footer-status" id="systemStatus">Trạng thái: Đang chờ lệnh...</p>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      
+      // 1. Cập nhật Joystick
+      if(data.x !== undefined) {
+        // Cập nhật số
+        document.getElementById('xVal').innerText = data.x;
+        
+        // Cập nhật thanh bar (0-1024 -> 0-100%)
+        var percent = (data.x / 1024) * 100;
+        document.getElementById('xBar').style.width = percent + "%";
+        
+        // Cập nhật nút nhấn
+        var swEl = document.getElementById('swStatus');
+        if (data.sw === 0) { // 0 là đang nhấn (INPUT_PULLUP)
+          swEl.innerText = "ĐANG NHẤN";
+          swEl.style.backgroundColor = "#e91e63"; // Hồng đậm
+        } else {
+          swEl.innerText = "THẢ RA";
+          swEl.style.backgroundColor = "#9e9e9e"; // Xám
+        }
+      }
+      
+      // 2. Cập nhật thông báo hệ thống
+      if(data.msg !== undefined) {
+        document.getElementById('systemStatus').innerText = data.msg;
+      }
+    }
+
+    function sendCommand() {
+      var angle = document.getElementById('angleInput').value;
+      if(angle && angle != 0) {
+        websocket.send(angle); 
+      } else {
+        alert("Vui lòng nhập góc khác 0");
+      }
+    }
+
+    function stopCommand() {
+      websocket.send("STOP");
+    }
+
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "X") {
-    return String(readX());  // Hiển thị giá trị của X
-  } else if (var == "DIRECTION") {
-    return direction;  // Hiển thị chiều quay của động cơ
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      
+      if (msg == "STOP") {
+        isRunning = false;
+        ws.textAll("{\"msg\":\"Đã dừng động cơ\"}");
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      } 
+      else {
+        int inputAngle = msg.toInt();
+        if (inputAngle != 0) {
+          motorDirection = (inputAngle > 0) ? 1 : -1;
+          targetStepsPerCycle = map(abs(inputAngle), 0, 360, 0, stepperRevolution);
+          isRunning = true;
+          isWaiting = false;
+          currentStepCount = 0;
+          String dirText = (inputAngle > 0) ? "Thuận" : "Nghịch";
+          ws.textAll("{\"msg\":\"Đang quay " + dirText + " " + String(abs(inputAngle)) + " độ...\"}");
+        }
+      }
+    }
   }
-  return String();
-}
-
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected to WiFi! IP Address: ");
-  Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  // Khởi tạo Serial Monitor
   Serial.begin(9600);
+  
+  pinMode(JOY_X_PIN, INPUT);        // A0 là input Analog
+  pinMode(JOY_SW_PIN, INPUT_PULLUP);// D5 là input Digital (kích hoạt trở kéo lên)
+  
+  myStepper.setSpeed(12);
 
-  // Khởi tạo kết nối WiFi
-  initWiFi();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+  Serial.println(WiFi.localIP());
 
-  // Khởi tạo chân cảm biến joystick
-  pinMode(KEY_PIN, INPUT_PULLUP);
-
-  // Cấu hình động cơ bước
-  myStepper.setSpeed(10);
-
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", index_html);
   });
 
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"x\":\"" + String(readX()) + "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("steps", true)) {
-      steps = request->getParam("steps", true)->value().toInt();
-      Serial.print("Number of steps set to: ");
-      Serial.println(steps);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
 void loop() {
-  static unsigned long lastRead = 0;
-  const unsigned long motorInterval = 10;  // Khoảng thời gian giữa các bước động cơ (ms)
-  const unsigned long joystickInterval = 100;  // Khoảng thời gian đọc cảm biến joystick (ms)
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
 
-  static int currentStep = 0;        // Current step count
-  static String prevDirection = "";   // Lưu chiều quay trước đó
-
-  // Đọc giá trị cảm biến joystick theo chu kỳ
-  if (millis() - lastRead >= joystickInterval) {
-    lastRead = millis();
-    int xValue = readX();
-    
-    // Điều chỉnh chiều quay của động cơ dựa trên giá trị joystick
-    if (xValue > 542) {
-      direction = "Clockwise";         // Quay thuận nếu X lớn
-    } else if (xValue <= 542){
-      direction = "Counterclockwise";  // Quay ngược nếu X nhỏ
-    }
-
-    // Nếu động cơ không quay, giữ trạng thái là "Stopped"
-    if (steps == 0) {
-      direction = "Stopped";
-    }
-
-    // In thông tin thay đổi nếu có
-    if (direction != prevDirection) {
-      prevDirection = direction;
-      Serial.print("Joystick X Value: ");
-      Serial.println(xValue);
-      Serial.print("Motor Direction: ");
-      Serial.println(direction);
-      Serial.println();
-      currentStep = 0;
-    }
-  }
-
-  // Điều khiển động cơ bước
-  if (steps > 0) {
-      int totalSteps = map(steps, 0, 360, 0, stepperRevolution);
-      if (currentStep < totalSteps) {
-        myStepper.step(direction == "Clockwise" ? 1 : -1);
-        ESP.wdtFeed();  // Feed watchdog để tránh reset
-        currentStep++;
-      } else {
-        currentStep = 0;  // Reset step count after completing a full rotation
-        delay(500);
+  if (isRunning) {
+    if (isWaiting) {
+      if (currentMillis - lastCycleTime >= cycleDelay) {
+        isWaiting = false;      
+        currentStepCount = 0;   
       }
+    } 
+    else {
+      int stepChunk = 4; 
+      if (currentStepCount + stepChunk > targetStepsPerCycle) {
+        stepChunk = targetStepsPerCycle - currentStepCount;
+      }
+
+      if (stepChunk > 0) {
+        myStepper.step(motorDirection * stepChunk);
+        currentStepCount += stepChunk;
+      } else {
+        isWaiting = true;
+        lastCycleTime = currentMillis;
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      }
+    }
   }
 
-  // Kiểm tra nút nhấn để dừng động cơ
-  if (readKey()) {
-    direction = "Stopped";  // Nếu nhấn nút, dừng động cơ
-    Serial.println("Motor stopped");
-    steps = 0;
+  if (currentMillis - lastSensorTime >= 100) {
+    lastSensorTime = currentMillis;
+    
+    int xVal = analogRead(JOY_X_PIN);
+    int swVal = digitalRead(JOY_SW_PIN);
+    
+    String json = "{\"x\":" + String(xVal) + ",\"sw\":" + String(swVal) + "}";
+    ws.textAll(json);
   }
 }

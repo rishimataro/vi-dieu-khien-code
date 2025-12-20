@@ -2,196 +2,270 @@
 #include <ESPAsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <Stepper.h>
-#include "DHT.h" // Thư viện cho DHT11
+#include <DHT.h> // Thư viện cảm biến DHT
 
-// Thông tin WiFi
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+/* ================= CẤU HÌNH WIFI ================= */
+const char *ssid = "Thỏ";
+const char *password = "15072005";
 
-// Định nghĩa chân cho cảm biến nhiệt độ, độ ẩm, và động cơ bước
-#define DHT_PIN D5
-#define DHT_TYPE DHT11
+/* ================= PHẦN CỨNG ================= */
+// Cấu hình DHT
+#define DHTPIN D5     // Chân Data nối D5
+#define DHTTYPE DHT11 // Nếu dùng DHT22 thì đổi thành DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+// Chân Stepper nối driver ULN2003
 #define IN1 D1
 #define IN2 D2
 #define IN3 D3
 #define IN4 D4
 
-// Tạo đối tượng DHT
-DHT dht(DHT_PIN, DHT_TYPE);
-
-// Các biến cho động cơ bước
-const int stepperRevolution = 2048; // Số bước trong một vòng quay
+const int stepperRevolution = 2048; 
 Stepper myStepper(stepperRevolution, IN1, IN3, IN2, IN4);
 
-// Các thông số và trạng thái của động cơ
-int steps = 0;
-String direction = "Stopped"; // Chiều quay ban đầu là dừng
+/* ================= BIẾN ĐIỀU KHIỂN ================= */
+bool isRunning = false;          
+int targetStepsPerCycle = 0;     
+int currentStepCount = 0;        
+int motorDirection = 1;          
 
-// Tạo web server
+bool isWaiting = false;          
+unsigned long lastCycleTime = 0; 
+const int cycleDelay = 1000;     // Nghỉ 1 giây
+
+unsigned long lastSensorTime = 0;
+
+/* ================= SERVER ================= */
 AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
-// Hàm đọc dữ liệu từ cảm biến DHT
-float temperature = 0;
-float humidity = 0;
-
-void readDHTSensor() {
-  temperature = dht.readTemperature(); // Đọc nhiệt độ
-  humidity = dht.readHumidity();       // Đọc độ ẩm
-  if (isnan(temperature) || isnan(humidity)) {
-    Serial.println("Failed to read from DHT sensor!");
-    temperature = 0;
-    humidity = 0;
-  }
-}
-
-// HTML giao diện web
+/* ================= GIAO DIỆN WEB (HTML) ================= */
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Stepper Motor Control</title>
+  <title>DHT Stepper UI</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <style>
+    body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; margin-top: 20px; background-color: #f7f9fc; }
+    .card { max-width: 400px; margin: auto; background: white; padding: 25px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.1); }
+    h2 { color: #333; margin-bottom: 20px; }
+    
+    /* Phần hiển thị DHT */
+    .sensor-row { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 20px; }
+    .sensor-box { 
+      flex: 1; 
+      padding: 15px; 
+      border-radius: 8px; 
+      color: white;
+      text-align: center;
+    }
+    .box-temp { background-color: #ff9800; } /* Cam */
+    .box-hum { background-color: #03a9f4; }  /* Xanh dương */
+    
+    .sensor-label { font-size: 14px; opacity: 0.9; }
+    .sensor-val { font-size: 28px; font-weight: bold; margin: 5px 0; }
+    .sensor-unit { font-size: 14px; }
+
+    /* Phần điều khiển động cơ */
+    hr { border: 0; border-top: 1px solid #eee; margin: 20px 0; }
+    input { padding: 12px; font-size: 16px; width: 60%; text-align: center; border: 1px solid #ccc; border-radius: 6px; margin-bottom: 10px; }
+    .btn-group { margin-top: 15px; }
+    button { padding: 12px 25px; font-size: 16px; border: none; cursor: pointer; border-radius: 6px; color: white; font-weight: bold; width: 45%; transition: 0.3s; }
+    .btn-start { background-color: #28a745; }
+    .btn-stop { background-color: #dc3545; }
+    .footer-status { margin-top: 20px; font-style: italic; color: #555; }
+  </style>
 </head>
 <body>
-  <h1>Stepper Motor Control</h1>
-  <p>Temperature: <span id="temperature">%TEMP%</span> &deg;C</p>
-  <p>Humidity: <span id="humidity">%HUM%</span> %</p>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="steps">Number of steps (0-360): </label>
-    <input type="number" name="steps" min="0" max="360" required>
-    <input type="submit" value="GO!">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
+  <div class="card">
+    <h2>Giám Sát Môi Trường</h2>
+    
+    <div class="sensor-row">
+      <div class="sensor-box box-temp">
+        <div class="sensor-label">NHIỆT ĐỘ</div>
+        <div id="tempVal" class="sensor-val">--</div>
+        <div class="sensor-unit">°C</div>
+      </div>
+      <div class="sensor-box box-hum">
+        <div class="sensor-label">ĐỘ ẨM</div>
+        <div id="humVal" class="sensor-val">--</div>
+        <div class="sensor-unit">%</div>
+      </div>
+    </div>
+    
+    <div id="dhtStatus" style="font-size: 12px; color: gray;">Đang đọc dữ liệu...</div>
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("temperature").innerHTML = data.temperature;
-          document.getElementById("humidity").innerHTML = data.humidity;
-          document.getElementById("direction").innerHTML = data.direction;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+    <hr>
+
+    <h3>Điều khiển Động cơ</h3>
+    <label style="font-weight:bold;">Nhập góc quay (Độ):</label><br>
+    <input type="number" id="angleInput" placeholder="VD: 90 hoặc -90">
+    <div style="font-size: 12px; color: #666; margin-top: 5px;">Số Dương (+) = Quay Thuận<br>Số Âm (-) = Quay Nghịch</div>
+
+    <div class="btn-group">
+      <button class="btn-start" onclick="sendCommand()">BẮT ĐẦU</button>
+      <button class="btn-stop" onclick="stopCommand()">DỪNG LẠI</button>
+    </div>
+    
+    <p class="footer-status" id="systemStatus">Trạng thái: Đang chờ lệnh...</p>
+  </div>
+
+  <script>
+    var gateway = `ws://${window.location.hostname}/ws`;
+    var websocket;
+
+    function initWebSocket() {
+      websocket = new WebSocket(gateway);
+      websocket.onopen = function() { console.log('Connected'); };
+      websocket.onclose = function() { setTimeout(initWebSocket, 2000); };
+      websocket.onmessage = onMessage;
+    }
+
+    function onMessage(event) {
+      var data = JSON.parse(event.data);
+      
+      // 1. Cập nhật DHT
+      if(data.temp !== undefined && data.hum !== undefined) {
+        document.getElementById('tempVal').innerText = data.temp;
+        document.getElementById('humVal').innerText = data.hum;
+        document.getElementById('dhtStatus').innerText = "Cập nhật lúc: " + new Date().toLocaleTimeString();
+        
+        // Đổi màu cảnh báo nhiệt độ
+        var tempBox = document.querySelector('.box-temp');
+        if(data.temp > 35) tempBox.style.backgroundColor = "#d32f2f"; // Đỏ (Nóng)
+        else if(data.temp < 20) tempBox.style.backgroundColor = "#1976d2"; // Xanh đậm (Lạnh)
+        else tempBox.style.backgroundColor = "#ff9800"; // Cam (Bình thường)
+      }
+      
+      // 2. Cập nhật thông báo hệ thống
+      if(data.msg !== undefined) {
+        document.getElementById('systemStatus').innerText = data.msg;
+      }
+    }
+
+    function sendCommand() {
+      var angle = document.getElementById('angleInput').value;
+      if(angle && angle != 0) {
+        websocket.send(angle); 
+      } else {
+        alert("Vui lòng nhập góc khác 0");
+      }
+    }
+
+    function stopCommand() {
+      websocket.send("STOP");
+    }
+
+    window.onload = initWebSocket;
   </script>
 </body>
 </html>
 )rawliteral";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "TEMP") {
-    return String(temperature);
-  } else if (var == "HUM") {
-    return String(humidity);
-  } else if (var == "DIRECTION") {
-    return direction; // Hiển thị chiều quay của động cơ
+/* ================= XỬ LÝ WEBSOCKET ================= */
+void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_DATA) {
+    AwsFrameInfo *info = (AwsFrameInfo*)arg;
+    if (info->final && info->index == 0 && info->len == len) {
+      data[len] = 0;
+      String msg = (char*)data;
+      
+      if (msg == "STOP") {
+        isRunning = false;
+        ws.textAll("{\"msg\":\"Đã dừng động cơ\"}");
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      } 
+      else {
+        int inputAngle = msg.toInt();
+        if (inputAngle != 0) {
+          motorDirection = (inputAngle > 0) ? 1 : -1;
+          targetStepsPerCycle = map(abs(inputAngle), 0, 360, 0, stepperRevolution);
+          isRunning = true;
+          isWaiting = false;
+          currentStepCount = 0;
+          String dirText = (inputAngle > 0) ? "Thuận" : "Nghịch";
+          ws.textAll("{\"msg\":\"Đang quay " + dirText + " " + String(abs(inputAngle)) + " độ...\"}");
+        }
+      }
+    }
   }
-  return String();
 }
 
-void initWiFi() {
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(9600);
+  
+  // Khởi động DHT
+  dht.begin();
+  
+  // Tốc độ động cơ
+  myStepper.setSpeed(12);
+
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
   while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
+    delay(500);
   }
-  Serial.println("\nConnected to WiFi! IP Address: ");
   Serial.println(WiFi.localIP());
-}
 
-void setup() {
-  // Khởi tạo Serial Monitor
-  Serial.begin(9600);
-
-  // Khởi tạo cảm biến DHT
-  dht.begin();
-
-  // Khởi tạo kết nối WiFi
-  initWiFi();
-
-  // Cấu hình động cơ bước
-  myStepper.setSpeed(10);
-
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", index_html);
   });
 
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"temperature\":\"" + String(temperature) + "\",\"humidity\":\"" + String(humidity) +
-                          "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("steps", true)) {
-      steps = request->getParam("steps", true)->value().toInt();
-      Serial.print("Number of steps set to: ");
-      Serial.println(steps);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
-
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.begin();
 }
 
+/* ================= LOOP ================= */
 void loop() {
-  static unsigned long lastDHTRead = 0;
-  const unsigned long DHTInterval = 2000; // Đọc cảm biến DHT mỗi 2 giây
-  const unsigned long motorInterval = 10; // Khoảng thời gian giữa các bước động cơ (ms)
+  ws.cleanupClients();
+  unsigned long currentMillis = millis();
 
-  static int currentStep = 0;
-  static String prevDirection = "";
+  // --- LOGIC 1: ĐỘNG CƠ BƯỚC ---
+  if (isRunning) {
+    if (isWaiting) {
+      if (currentMillis - lastCycleTime >= cycleDelay) {
+        isWaiting = false;      
+        currentStepCount = 0;   
+      }
+    } 
+    else {
+      int stepChunk = 4; 
+      if (currentStepCount + stepChunk > targetStepsPerCycle) {
+        stepChunk = targetStepsPerCycle - currentStepCount;
+      }
 
-  // Đọc cảm biến DHT theo chu kỳ
-  if (millis() - lastDHTRead >= DHTInterval) {
-    lastDHTRead = millis();
-    readDHTSensor();
-
-    // Điều chỉnh chiều quay của động cơ dựa trên nhiệt độ
-    if (temperature > 28) {
-      direction = "Counterclockwise";  // Ngược chiều
-    } else {
-      direction = "Clockwise";         // Thuận chiều
-    }
-    Serial.print("Temperature: ");
-    Serial.print(temperature);
-    Serial.println("°C");
-    Serial.print("Humidity: ");
-    Serial.print(humidity);
-    Serial.println("%");
-    Serial.print("Motor Direction: ");
-    Serial.println(direction);
-
-    if (direction != prevDirection) {
-      prevDirection = direction;
-      currentStep = 0;
+      if (stepChunk > 0) {
+        myStepper.step(motorDirection * stepChunk);
+        currentStepCount += stepChunk;
+      } else {
+        isWaiting = true;
+        lastCycleTime = currentMillis;
+        digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+        digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+      }
     }
   }
 
-  // Điều khiển động cơ bước
-  if (steps > 0) {
-    int totalSteps = map(steps, 0, 360, 0, stepperRevolution);
-    if (currentStep < totalSteps) {
-      myStepper.step(direction == "Clockwise" ? 1 : -1);
-      currentStep++;
-      yield();  // Nhường CPU cho các tác vụ khác
-      ESP.wdtFeed();
+  // --- LOGIC 2: ĐỌC DHT (Mỗi 2000ms = 2 giây) ---
+  // DHT11/22 đọc rất chậm, cần giãn cách thời gian để tránh lỗi nan
+  if (currentMillis - lastSensorTime >= 2000) {
+    lastSensorTime = currentMillis;
+    
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+
+    // Kiểm tra lỗi đọc
+    if (isnan(t) || isnan(h)) {
+      Serial.println("Lỗi đọc DHT!");
     } else {
-      currentStep = 0;
-      delay(500);
+      // Gửi JSON: {"temp": 28.5, "hum": 65.0}
+      String json = "{\"temp\":" + String(t, 1) + ",\"hum\":" + String(h, 1) + "}";
+      ws.textAll(json);
     }
   }
 }
