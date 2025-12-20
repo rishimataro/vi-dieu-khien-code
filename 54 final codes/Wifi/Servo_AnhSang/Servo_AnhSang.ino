@@ -110,12 +110,15 @@ void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventTyp
 void initWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) delay(500);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print("."); // Thêm dòng này để xem tiến trình kết nối
+  }
   Serial.println(WiFi.localIP());
 }
 
 void setup() {
-  Serial.begin(9600);
+  Serial.begin(115200);
   initWiFi();
   pinMode(lightSensor, INPUT);
   

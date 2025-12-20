@@ -1,184 +1,260 @@
 #include <ESP8266WiFi.h>
-#include <ESPAsyncTCP.h>
-#include <ESPAsyncWebServer.h>
+#include <ESP8266WebServer.h>
 
-// Thông tin WiFi
-const char *ssid = "Tran Thi Kim Loan";
-const char *password = "01229333995";
+// ================= THÔNG TIN WIFI =================
+const char* ssid = "Thỏ";
+const char* password = "15072005";
 
-// Định nghĩa chân cho cảm biến siêu âm và động cơ DC
-const int trigPin = D5;  // Chân trigger
-const int echoPin = D6;  // Chân echo
-const int motorPin1 = D1; // Chân điều khiển chiều quay 1
-const int motorPin2 = D2; // Chân điều khiển chiều quay 2
-const int motorSpeedPin = D4; // Chân PWM điều khiển tốc độ động cơ
+// ================= CẤU HÌNH CHÂN =================
+#define TRIG_PIN D5       // Chân phát sóng
+#define ECHO_PIN D6       // Chân thu sóng
 
-// Tạo web server
-AsyncWebServer server(80);
+#define IN1_PIN D1        // Chiều 1
+#define IN2_PIN D2        // Chiều 2
+#define SPEED_PIN D4      // Tốc độ (PWM)
 
-// Các biến để lưu giá trị
-int motorSpeed = 255;  // Tốc độ động cơ (0-255)
-String direction = "Stopped";  // Chiều quay ban đầu là dừng
+// ================= BIẾN TOÀN CỤC =================
+ESP8266WebServer server(80);
 
-// Đọc giá trị từ cảm biến siêu âm
-long readDistance() {
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
+// Biến cảm biến
+long duration;
+int distance = 0;
 
-  long duration = pulseIn(echoPin, HIGH);  // Đọc thời gian
-  long distance = duration * 0.034 / 2;   // Tính khoảng cách
-  return distance;
-}
+// Biến động cơ
+String currentDir = "STOP"; // FWD, REV, STOP
+int currentSpeed = 0;       // 0-255
 
-// HTML giao diện web
-const char index_html[] PROGMEM = R"rawliteral(
+// ================= GIAO DIỆN WEB (HTML/CSS/JS) =================
+const char index_html[] PROGMEM = R"=====(
 <!DOCTYPE html>
-<html>
+<html lang="vi">
 <head>
-  <title>DC Motor Control</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sonar & Motor Control</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background-color: #121212; text-align: center; color: #e0e0e0; margin: 0; padding: 20px; }
+    .container { max-width: 480px; margin: 0 auto; }
+    
+    .card { background: #1e1e1e; padding: 25px; border-radius: 15px; border: 1px solid #333; margin-bottom: 25px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+    
+    /* HIỂN THỊ SIÊU ÂM (RADAR STYLE) */
+    .sonar-box { 
+      width: 140px; height: 140px; margin: 0 auto; border-radius: 50%;
+      background: radial-gradient(circle, #004d40, #000);
+      display: flex; flex-direction: column; justify-content: center; align-items: center;
+      border: 3px solid #00acc1;
+      box-shadow: 0 0 15px #00acc1;
+      position: relative;
+    }
+    .sonar-box::after {
+      content: ''; position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+      border-radius: 50%;
+      background: conic-gradient(from 0deg, transparent 0deg, rgba(0, 255, 255, 0.4) 60deg, transparent 60deg);
+      animation: scan 2s linear infinite;
+    }
+    @keyframes scan { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+    .dist-val { font-size: 2.5em; font-weight: bold; color: #e0f7fa; z-index: 2; text-shadow: 0 0 5px #fff; }
+    .dist-unit { font-size: 0.8em; color: #80deea; z-index: 2; }
+
+    /* ĐIỀU KHIỂN MOTOR */
+    .status-text { font-size: 1.2em; margin-top: 5px; font-weight: bold; color: #aaa; transition: color 0.3s; }
+    
+    label { display: block; margin-bottom: 10px; color: #bdbdbd; font-weight: bold; }
+    
+    /* SLIDER */
+    input[type=range] { -webkit-appearance: none; width: 100%; margin: 20px 0; background: transparent; }
+    input[type=range]::-webkit-slider-runnable-track { width: 100%; height: 8px; cursor: pointer; background: #444; border-radius: 4px; }
+    input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; height: 24px; width: 24px; border-radius: 50%; background: #ffca28; cursor: pointer; margin-top: -8px; }
+    .speed-display { font-size: 1.5em; color: #ffca28; font-weight: bold; font-family: monospace; }
+
+    /* BUTTONS */
+    .btn-group { display: flex; gap: 10px; margin-top: 20px; }
+    button { flex: 1; padding: 15px; border: none; border-radius: 8px; font-size: 14px; font-weight: bold; cursor: pointer; color: white; transition: 0.2s; text-transform: uppercase; }
+    
+    .btn-fwd { background-color: #43a047; } 
+    .btn-stop { background-color: #c62828; } 
+    .btn-rev { background-color: #fbc02d; color: #000; } 
+    
+    button:hover { filter: brightness(1.1); transform: translateY(-2px); }
+    .active { border: 2px solid white; box-shadow: 0 0 10px rgba(255,255,255,0.5); transform: scale(0.98); }
+
+  </style>
 </head>
 <body>
-  <h1>DC Motor Control</h1>
-  <p>Distance from sensor: <span id="distance">%DISTANCE%</span> cm</p>
-  <p>Motor Direction: <span id="direction">%DIRECTION%</span></p>
-  <form id="motorForm">
-    <label for="steps">Speed (0-255): </label>
-    <input type="number" name="steps" min="0" max="255" required>
-    <input type="submit" value="Set Speed">
-  </form>
-  <script>
-    document.getElementById('motorForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("distance").innerHTML = data.distance;
-          document.getElementById("direction").innerHTML = data.direction;
-          document.getElementById("speed").innerHTML = data.speed;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+  <div class="container">
+    <h2 style="color:#00acc1; border-bottom: 1px solid #333; padding-bottom: 10px;">SONAR & MOTOR</h2>
+
+    <div class="card">
+      <div style="margin-bottom:15px; color:#aaa;">KHOẢNG CÁCH ĐO ĐƯỢC</div>
+      <div class="sonar-box">
+        <div class="dist-val" id="dist">--</div>
+        <div class="dist-unit">CM</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="margin-bottom:10px; color:#aaa;">TRẠNG THÁI:</div>
+      <div class="status-text" id="motorState">ĐÃ DỪNG</div>
+      
+      <div style="margin-top:25px;">
+        <label>TỐC ĐỘ: <span class="speed-display" id="spdDisp">0</span></label>
+        <input type="range" id="slider" min="0" max="255" value="0" oninput="onSliderChange(this.value)" onchange="sendData()">
+      </div>
+      
+      <div class="btn-group">
+        <button id="btnFwd" class="btn-fwd" onclick="setDirection('FWD')">THUẬN</button>
+        <button id="btnStop" class="btn-stop" onclick="setDirection('STOP')">DỪNG</button>
+        <button id="btnRev" class="btn-rev" onclick="setDirection('REV')">NGHỊCH</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentDir = 'STOP';
+
+    // 1. CẬP NHẬT KHOẢNG CÁCH (0.2s/lần)
+    setInterval(() => {
+      fetch("/readDist").then(r => r.json()).then(data => {
+        document.getElementById("dist").innerText = data.val;
+      });
+    }, 200);
+
+    // 2. XỬ LÝ GIAO DIỆN
+    function onSliderChange(val) {
+      document.getElementById("spdDisp").innerText = val;
+    }
+
+    function setDirection(dir) {
+      currentDir = dir;
+      // Highlight nút
+      document.querySelectorAll("button").forEach(b => b.classList.remove("active"));
+      if (dir === 'FWD') document.getElementById("btnFwd").classList.add("active");
+      if (dir === 'STOP') document.getElementById("btnStop").classList.add("active");
+      if (dir === 'REV') document.getElementById("btnRev").classList.add("active");
+      
+      sendData();
+    }
+
+    // 3. GỬI LỆNH ĐIỀU KHIỂN
+    function sendData() {
+      let speed = document.getElementById("slider").value;
+      
+      fetch("/setMotor?dir=" + currentDir + "&spd=" + speed).then(r => r.json()).then(res => {
+        let st = document.getElementById("motorState");
+        st.innerText = res.state;
+        
+        if (currentDir === 'FWD') st.style.color = "#43a047";
+        else if (currentDir === 'REV') st.style.color = "#fbc02d";
+        else st.style.color = "#ef5350";
+      });
+    }
   </script>
 </body>
 </html>
-)rawliteral";
+)=====";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "DISTANCE") {
-    return String(readDistance());  // Hiển thị giá trị khoảng cách
-  } else if (var == "DIRECTION") {
-    return direction;  // Hiển thị chiều quay của động cơ
-  } else if (var == "SPEED") {
-    return String(motorSpeed);  // Hiển thị tốc độ của động cơ
-  }
-  return String();
+// ================= HÀM XỬ LÝ SERVER =================
+
+// Trả về khoảng cách JSON
+void handleReadDist() {
+  String json = "{\"val\":\"" + String(distance) + "\"}";
+  server.send(200, "application/json", json);
 }
 
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected! IP Address: ");
-  Serial.println(WiFi.localIP());
-}
+// Xử lý lệnh Động cơ
+void handleSetMotor() {
+  if (server.hasArg("dir") && server.hasArg("spd")) {
+    String dir = server.arg("dir");
+    int spd = server.arg("spd").toInt();
+    spd = constrain(spd, 0, 255);
 
-void setup() {
-  // Khởi tạo Serial Monitor
-  Serial.begin(9600);
+    currentDir = dir;
+    currentSpeed = spd;
+    String stateMsg = "";
 
-  // Khởi tạo kết nối WiFi
-  initWiFi();
-
-  // Khởi tạo chân cho cảm biến siêu âm
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-
-  // Khởi tạo chân điều khiển động cơ DC
-  pinMode(motorPin1, OUTPUT);
-  pinMode(motorPin2, OUTPUT);
-  pinMode(motorSpeedPin, OUTPUT);
-
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
-  });
-
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"distance\":\"" + String(readDistance()) + "\",\"direction\":\"" + direction + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("steps", true)) {
-      motorSpeed = request->getParam("steps", true)->value().toInt();
-      motorSpeed = constrain(motorSpeed, 0, 255);  // Đảm bảo tốc độ nằm trong khoảng 0-255
-      Serial.print("Motor speed set to: ");
-      Serial.println(motorSpeed);
-
-      // Điều chỉnh chiều quay và tốc độ động cơ dựa trên khoảng cách
-      long distance = readDistance();
-      if (distance > 20) {
-        direction = "Clockwise";
-        digitalWrite(motorPin1, HIGH);
-        digitalWrite(motorPin2, LOW);
-      } else {
-        direction = "Counterclockwise";
-        digitalWrite(motorPin1, LOW);
-        digitalWrite(motorPin2, HIGH);
-      }
-
-      // Nếu tốc độ là 0, dừng động cơ
-      if (motorSpeed == 0) {
-        direction = "Stopped";
-        digitalWrite(motorPin1, LOW);
-        digitalWrite(motorPin2, LOW);  // Tắt cả hai chân điều khiển chiều quay
-        analogWrite(motorSpeedPin, 0); // Tắt tín hiệu PWM
-      } else {
-        analogWrite(motorSpeedPin, motorSpeed); // Điều chỉnh tốc độ động cơ
-      }
+    // LOGIC ĐIỀU KHIỂN
+    if (dir == "STOP") {
+      digitalWrite(IN1_PIN, LOW);
+      digitalWrite(IN2_PIN, LOW);
+      analogWrite(SPEED_PIN, 0);
+      stateMsg = "ĐÃ DỪNG ⛔";
+    } 
+    else if (dir == "FWD") {
+      digitalWrite(IN1_PIN, HIGH);
+      digitalWrite(IN2_PIN, LOW);
+      analogWrite(SPEED_PIN, spd);
+      stateMsg = "QUAY THUẬN ↻";
+    } 
+    else if (dir == "REV") {
+      digitalWrite(IN1_PIN, LOW);
+      digitalWrite(IN2_PIN, HIGH);
+      analogWrite(SPEED_PIN, spd);
+      stateMsg = "QUAY NGHỊCH ↺";
     }
-    request->send(200, "text/plain", "Settings updated");
-  });
+
+    String json = "{\"state\":\"" + stateMsg + "\"}";
+    server.send(200, "application/json", json);
+  } else {
+    server.send(400, "text/plain", "Missing args");
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+
+  // Cấu hình chân Động cơ
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+  pinMode(SPEED_PIN, OUTPUT);
+  
+  // Cấu hình chân Siêu âm
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  // Mặc định tắt
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, LOW);
+  analogWrite(SPEED_PIN, 0);
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println("\nIP: " + WiFi.localIP().toString());
+
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", index_html); });
+  server.on("/readDist", HTTP_GET, handleReadDist);
+  server.on("/setMotor", HTTP_GET, handleSetMotor);
 
   server.begin();
 }
 
+// ================= LOOP =================
 void loop() {
- long distance = readDistance();
-  if (distance > 20) {
-    direction = "Clockwise";
-    digitalWrite(motorPin1, HIGH);
-    digitalWrite(motorPin2, LOW);
-  } else {
-    direction = "Counterclockwise";
-    digitalWrite(motorPin1, LOW);
-    digitalWrite(motorPin2, HIGH);
-  }
+  server.handleClient();
+  static unsigned long lastSensorRead = 0;
 
-  // Nếu tốc độ là 0, dừng động cơ
-  if (motorSpeed == 0) {
-    direction = "Stopped";
-    digitalWrite(motorPin1, LOW);
-    digitalWrite(motorPin2, LOW);  // Tắt cả hai chân điều khiển chiều quay
-    analogWrite(motorSpeedPin, 0); // Tắt tín hiệu PWM
-  } else {
-    analogWrite(motorSpeedPin, motorSpeed); // Điều chỉnh tốc độ động cơ
+  // Đọc cảm biến siêu âm (Non-blocking)
+  if (millis() - lastSensorRead >= 200) {
+    lastSensorRead = millis();
+    
+    // Phát xung
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+    
+    // Đọc xung (Timeout 30ms = 30000us)
+    // Rất quan trọng: Nếu không có timeout, ESP sẽ bị treo khi không có vật cản
+    duration = pulseIn(ECHO_PIN, HIGH, 30000);
+    
+    if (duration == 0) distance = 0;
+    else distance = duration * 0.034 / 2;
   }
 }

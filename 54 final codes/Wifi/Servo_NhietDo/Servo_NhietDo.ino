@@ -1,180 +1,217 @@
 #include <ESP8266WiFi.h>
-#include <ESPAsyncTCP.h>
-#include <ESPAsyncWebServer.h>
+#include <ESP8266WebServer.h>
 #include <Servo.h>
-#include "DHT.h" // Thư viện cho DHT11
+#include "DHT.h"
 
-// Thông tin WiFi
-const char *ssid = "D320";
-const char *password = "20012005";
+// ================= THÔNG TIN WIFI =================
+const char* ssid = "Thỏ";
+const char* password = "15072005";
 
-// Định nghĩa chân cho cảm biến DHT và servo
+// ================= CẤU HÌNH CHÂN =================
 #define DHT_PIN D5
 #define DHT_TYPE DHT11
 #define SERVO_PIN D1
 
-// Tạo đối tượng DHT và Servo
+// ================= BIẾN TOÀN CỤC =================
 DHT dht(DHT_PIN, DHT_TYPE);
 Servo myServo;
+ESP8266WebServer server(80);
 
-// Biến nhiệt độ và độ ẩm
+// Biến cảm biến
 float temperature = 0;
 float humidity = 0;
 
-// Góc servo cho các điều kiện
-int angleConditionMet = 90;   // Góc khi điều kiện thỏa
-int angleConditionNotMet = 0; // Góc khi điều kiện không thỏa
+// Biến điều khiển Servo
+int targetAngle = 90;       // Góc đích muốn quay tới
+bool isRunning = false;     // Trạng thái: Đang chạy lặp hay Dừng
+bool servoState = false;    // false = ở 0 độ, true = ở targetAngle
+unsigned long lastServoMove = 0;
+const int servoSpeed = 600; // Tốc độ đảo chiều (ms) - 0.6 giây đổi 1 lần
 
-// Tạo web server
-AsyncWebServer server(80);
+// Thời gian cập nhật cảm biến
+unsigned long lastSensorRead = 0;
+const long sensorInterval = 1000; // Cập nhật mỗi 1 giây (nhanh nhất cho DHT11)
 
-// Hàm đọc dữ liệu từ cảm biến DHT
-void readDHTSensor() {
-  temperature = dht.readTemperature(); // Đọc nhiệt độ
-  humidity = dht.readHumidity();       // Đọc độ ẩm
-  if (isnan(temperature) || isnan(humidity)) {
-    Serial.println("Failed to read from DHT sensor!");
-    temperature = 0;
-    humidity = 0;
-  }
-}
-
-// HTML giao diện web
-const char index_html[] PROGMEM = R"rawliteral(
+// ================= GIAO DIỆN WEB =================
+const char index_html[] PROGMEM = R"=====(
 <!DOCTYPE html>
-<html>
+<html lang="vi">
 <head>
-  <title>Servo Control</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Auto Loop Servo</title>
+  <style>
+    body { font-family: 'Arial', sans-serif; background-color: #f4f7f6; text-align: center; margin: 0; padding: 20px; color: #333; }
+    .container { max-width: 400px; margin: 0 auto; }
+    
+    .card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); margin-bottom: 20px; }
+    
+    /* Hiển thị cảm biến */
+    .sensor-row { display: flex; justify-content: space-around; margin-bottom: 10px; }
+    .val-box { font-size: 1.2em; font-weight: bold; }
+    .temp { color: #e74c3c; }
+    .hum { color: #3498db; }
+
+    /* Điều khiển Servo */
+    input[type=number] { padding: 12px; width: 70%; border: 2px solid #ddd; border-radius: 8px; font-size: 18px; text-align: center; outline: none; }
+    input[type=number]:focus { border-color: #007bff; }
+
+    .btn-group { display: flex; gap: 10px; margin-top: 15px; }
+    button { flex: 1; padding: 15px; border: none; border-radius: 8px; font-size: 16px; font-weight: bold; cursor: pointer; color: white; transition: 0.2s; }
+    
+    .btn-start { background-color: #28a745; box-shadow: 0 4px 0 #218838; }
+    .btn-start:active { transform: translateY(4px); box-shadow: none; }
+    
+    .btn-stop { background-color: #dc3545; box-shadow: 0 4px 0 #c82333; }
+    .btn-stop:active { transform: translateY(4px); box-shadow: none; }
+
+    .status { margin-top: 10px; font-style: italic; color: #666; font-size: 0.9em; }
+    
+    /* Animation trạng thái đang chạy */
+    .running-dot { height: 10px; width: 10px; background-color: #28a745; border-radius: 50%; display: inline-block; animation: blink 1s infinite; }
+    @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; } }
+  </style>
 </head>
 <body>
-  <h1>Servo Control</h1>
-  <p>Temperature: <span id="temperature">%TEMP%</span> &deg;C</p>
-  <p>Humidity: <span id="humidity">%HUM%</span> %</p>
-  <form id="servoForm">
-    <label for="angleMet">Angle when condition met (0-180): </label>
-    <input type="number" name="angleMet" min="0" max="180" required>
-    <br>
-    <label for="angleNotMet">Angle when condition not met (0-180): </label>
-    <input type="number" name="angleNotMet" min="0" max="180" required>
-    <br>
-    <input type="submit" value="Update">
-  </form>
-  <script>
-    document.getElementById('servoForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("temperature").innerHTML = data.temperature;
-          document.getElementById("humidity").innerHTML = data.humidity;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+  <div class="container">
+    <h2>🤖 Điều Khiển Tự Động</h2>
+
+    <div class="card">
+      <div class="sensor-row">
+        <div class="val-box temp">🌡️ <span id="temp">--</span> °C</div>
+        <div class="val-box hum">💧 <span id="hum">--</span> %</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <label style="display:block; margin-bottom:10px; font-weight:bold;">Nhập góc quay (0-180):</label>
+      <input type="number" id="angleInput" placeholder="VD: 90" value="90" min="0" max="180">
+      
+      <div class="btn-group">
+        <button class="btn-start" onclick="controlLoop(true)">CHẠY LIÊN TỤC</button>
+        <button class="btn-stop" onclick="controlLoop(false)">DỪNG LẠI</button>
+      </div>
+      
+      <div id="status-msg" class="status">Đang chờ lệnh...</div>
+    </div>
+  </div>
+
+  <script>
+    // 1. Cập nhật cảm biến (1 giây/lần)
+    setInterval(() => {
+      fetch("/readDHT").then(r => r.json()).then(data => {
+        document.getElementById("temp").innerText = data.temp;
+        document.getElementById("hum").innerText = data.hum;
+      });
+    }, 1000);
+
+    // 2. Gửi lệnh chạy/dừng
+    function controlLoop(run) {
+      let msg = document.getElementById("status-msg");
+      let angle = document.getElementById("angleInput").value;
+
+      if(run) {
+        // Gửi lệnh BẮT ĐẦU kèm góc
+        fetch("/setLoop?run=1&angle=" + angle).then(r => {
+          msg.innerHTML = "<span class='running-dot'></span> Đang chạy: 0 ↔ " + angle + "°";
+        });
+      } else {
+        // Gửi lệnh DỪNG
+        fetch("/setLoop?run=0").then(r => {
+          msg.innerText = "⛔ Đã dừng servo về 0°";
+        });
+      }
+    }
   </script>
 </body>
 </html>
-)rawliteral";
+)=====";
 
-// Hàm xử lý HTML
-String processor(const String &var) {
-  if (var == "TEMP") {
-    return String(temperature);
-  } else if (var == "HUM") {
-    return String(humidity);
-  }
-  return String();
+// ================= HÀM XỬ LÝ =================
+
+void handleReadDHT() {
+  String json = "{";
+  json += "\"temp\":\"" + String(temperature, 1) + "\",";
+  json += "\"hum\":\"" + String(humidity, 0) + "\"";
+  json += "}";
+  server.send(200, "application/json", json);
 }
 
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected to WiFi! IP Address: ");
-  Serial.println(WiFi.localIP());
-}
-
-void setup() {
-  // Khởi tạo Serial Monitor
-  Serial.begin(9600);
-
-  // Khởi tạo cảm biến DHT
-  dht.begin();
-
-  // Khởi tạo kết nối WiFi
-  initWiFi();
-
-  // Khởi tạo Servo
-  myServo.attach(SERVO_PIN);
-  myServo.write(angleConditionNotMet); // Servo khởi đầu ở góc không thỏa
-
-  // Web server routes
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
-  });
-
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"temperature\":\"" + String(temperature) + "\",\"humidity\":\"" + String(humidity) + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
-
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("angleMet", true) && request->hasParam("angleNotMet", true)) {
-      angleConditionMet = request->getParam("angleMet", true)->value().toInt();
-      angleConditionNotMet = request->getParam("angleNotMet", true)->value().toInt();
-
-      angleConditionMet = constrain(angleConditionMet, 0, 180);
-      angleConditionNotMet = constrain(angleConditionNotMet, 0, 180);
-
-      Serial.print("Updated angles -> Met: ");
-      Serial.print(angleConditionMet);
-      Serial.print(", Not Met: ");
-      Serial.println(angleConditionNotMet);
+void handleSetLoop() {
+  if (server.hasArg("run")) {
+    int r = server.arg("run").toInt();
+    
+    if (r == 1) {
+      // Bật chế độ chạy
+      isRunning = true;
+      if (server.hasArg("angle")) {
+        targetAngle = server.arg("angle").toInt();
+        targetAngle = constrain(targetAngle, 0, 180);
+      }
+      server.send(200, "text/plain", "Start");
+    } else {
+      // Tắt chế độ chạy
+      isRunning = false;
+      myServo.write(0); // Về vị trí 0 ngay lập tức
+      server.send(200, "text/plain", "Stop");
     }
-    request->send(200, "text/plain", "Angles updated");
-  });
+  } else {
+    server.send(400, "text/plain", "Bad Request");
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  dht.begin();
+  myServo.attach(SERVO_PIN, 500, 2500);
+  myServo.write(0);
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println("\nIP: " + WiFi.localIP().toString());
+
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", index_html); });
+  server.on("/readDHT", HTTP_GET, handleReadDHT);
+  server.on("/setLoop", HTTP_GET, handleSetLoop);
 
   server.begin();
 }
 
+// ================= LOOP =================
 void loop() {
-  static unsigned long lastDHTRead = 0;
-  const unsigned long DHTInterval = 2000; // Đọc cảm biến DHT mỗi 2 giây
+  server.handleClient();
+  unsigned long currentMillis = millis();
 
-  // Đọc cảm biến DHT theo chu kỳ
-  if (millis() - lastDHTRead >= DHTInterval) {
-    lastDHTRead = millis();
-    readDHTSensor();
-
-    // Điều chỉnh servo dựa trên nhiệt độ
-    if (temperature > 27) {
-      myServo.write(angleConditionMet); // Góc khi điều kiện thỏa
-    } else {
-      myServo.write(angleConditionNotMet); // Góc khi điều kiện không thỏa
+  // 1. ĐỌC CẢM BIẾN (Mỗi 1 giây)
+  if (currentMillis - lastSensorRead >= sensorInterval) {
+    lastSensorRead = currentMillis;
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h)) {
+      temperature = t;
+      humidity = h;
     }
-
-    Serial.print("Temperature: ");
-    Serial.print(temperature);
-    Serial.println("°C");
-    Serial.print("Humidity: ");
-    Serial.print(humidity);
-    Serial.println("%");
-    Serial.print("Servo Condition: ");
-    Serial.println(temperature > 27 ? "Condition Met" : "Condition Not Met");
   }
-  delay(500);
-  myServo.write(0);
-  delay(500);
+
+  // 2. XỬ LÝ SERVO CHẠY LIÊN TỤC (Non-blocking)
+  if (isRunning) {
+    // Kiểm tra đã đến lúc đảo chiều chưa
+    if (currentMillis - lastServoMove >= servoSpeed) {
+      lastServoMove = currentMillis; // Lưu thời điểm hiện tại
+      
+      if (servoState) {
+        // Nếu đang ở góc Target -> Về 0
+        myServo.write(0);
+        servoState = false; 
+      } else {
+        // Nếu đang ở 0 -> Lên góc Target
+        myServo.write(targetAngle);
+        servoState = true;
+      }
+    }
+  }
 }

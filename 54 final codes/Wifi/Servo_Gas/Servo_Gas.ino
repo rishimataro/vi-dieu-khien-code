@@ -1,143 +1,233 @@
 #include <ESP8266WiFi.h>
-#include <ESPAsyncTCP.h>
-#include <ESPAsyncWebServer.h>
+#include <ESP8266WebServer.h>
 #include <Servo.h>
 
-// WiFi thông tin
-const char *ssid = "D320";
-const char *password = "20012005";
+// ================= THÔNG TIN WIFI =================
+const char* ssid = "Thỏ";
+const char* password = "15072005";
 
-// Cảm biến khí gas và servo
-#define gasSensor A0      // Chân analog để đọc giá trị cảm biến khí gas
-#define servoPin D1       // Chân servo
+// ================= CẤU HÌNH CHÂN =================
+#define GAS_PIN A0        // Chân Analog đọc cảm biến Gas
+#define SERVO_PIN D1      // Chân điều khiển Servo
 
+// ================= BIẾN TOÀN CỤC =================
 Servo myServo;
-int gasValue = 0;        // Giá trị cảm biến khí gas
-int angleConditionMet = 0;     // Góc khi có khí gas
-int angleConditionNotMet = 0;  // Góc khi không có khí gas
+ESP8266WebServer server(80);
 
-// Tạo web server
-AsyncWebServer server(80);
+// Biến cảm biến
+int gasValue = 0;
 
-// HTML giao diện web
-const char index_html[] PROGMEM = R"rawliteral(
+// Biến điều khiển Servo
+int targetAngle = 90;       // Góc đích muốn quay tới
+bool isRunning = false;     // Trạng thái: Đang chạy lặp hay Dừng
+bool servoState = false;    // false = ở 0 độ, true = ở targetAngle
+unsigned long lastServoMove = 0;
+const int servoSpeed = 600; // Tốc độ đảo chiều (ms)
+
+// Thời gian cập nhật cảm biến
+unsigned long lastSensorRead = 0;
+const long sensorInterval = 500; // Cập nhật mỗi 0.5 giây
+
+// ================= GIAO DIỆN WEB =================
+const char index_html[] PROGMEM = R"=====(
 <!DOCTYPE html>
-<html>
+<html lang="vi">
 <head>
-  <title>Servo Control</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Gas Detector & Servo</title>
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; background-color: #f0f2f5; text-align: center; margin: 0; padding: 20px; color: #333; }
+    .container { max-width: 450px; margin: 0 auto; }
+    
+    .card { background: white; padding: 25px; border-radius: 15px; box-shadow: 0 8px 16px rgba(0,0,0,0.1); margin-bottom: 25px; transition: transform 0.2s; }
+    .card:hover { transform: translateY(-2px); }
+    
+    /* Hiển thị cảm biến Gas */
+    .gas-box { 
+      padding: 20px; border-radius: 12px; color: white; 
+      background: linear-gradient(135deg, #11998e, #38ef7d); /* Mặc định màu xanh */
+      transition: background 0.5s;
+    }
+    .gas-icon { font-size: 3em; margin-bottom: 5px; }
+    .gas-val { font-size: 2.5em; font-weight: bold; }
+    .gas-unit { font-size: 1em; opacity: 0.8; }
+    
+    /* Trạng thái cảnh báo (được JS thêm vào khi gas cao) */
+    .danger-mode {
+      background: linear-gradient(135deg, #cb2d3e, #ef473a) !important; /* Màu đỏ */
+      animation: pulse 1s infinite;
+    }
+    
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.8; } 100% { opacity: 1; } }
+
+    /* Điều khiển Servo */
+    label { font-weight: 600; display: block; margin-bottom: 10px; color: #555; }
+    input[type=number] { padding: 12px; width: 60%; border: 2px solid #ddd; border-radius: 8px; font-size: 18px; text-align: center; outline: none; }
+    input[type=number]:focus { border-color: #007bff; }
+
+    .btn-group { display: flex; gap: 10px; margin-top: 20px; }
+    button { flex: 1; padding: 15px; border: none; border-radius: 8px; font-size: 16px; font-weight: bold; cursor: pointer; color: white; transition: 0.2s; }
+    
+    .btn-start { background-color: #28a745; box-shadow: 0 4px 0 #218838; }
+    .btn-start:active { transform: translateY(4px); box-shadow: none; }
+    
+    .btn-stop { background-color: #dc3545; box-shadow: 0 4px 0 #c82333; }
+    .btn-stop:active { transform: translateY(4px); box-shadow: none; }
+
+    .status-text { margin-top: 15px; font-style: italic; color: #777; font-size: 0.9em; }
+  </style>
 </head>
 <body>
-  <h1>Servo Control</h1>
-  <p>Gas Sensor Value: <span id="gas">%GAS%</span></p>
-  <form id="servoForm">
-    <label for="angleMet">Angle (Gas Detected): </label>
-    <input type="number" name="angleMet" min="0" max="180" required>
-    <br>
-    <label for="angleNotMet">Angle (No Gas Detected): </label>
-    <input type="number" name="angleNotMet" min="0" max="180" required>
-    <br><br>
-    <input type="submit" value="Update">
-  </form>
-  <script>
-    document.getElementById('servoForm').addEventListener('submit', function (e) {
-      e.preventDefault();
-      const formData = new FormData(this);
-      fetch("/", {
-        method: "POST",
-        body: formData
-      }).then(response => response.text()).catch(error => console.error("Error:", error));
-    });
 
-    setInterval(function() {
-      fetch("/status")
-        .then(response => response.json())
-        .then(data => {
-          document.getElementById("gas").innerHTML = data.gas;
-        })
-        .catch(error => console.error("Error:", error));
-    }, 2000);
+  <div class="container">
+    <h2>☣️ Hệ Thống Giám Sát Khí Gas</h2>
+
+    <div class="card">
+      <div id="gas-display" class="gas-box">
+        <div class="gas-icon">♨️</div>
+        <div>
+          <span class="gas-val" id="gas">--</span>
+          <span class="gas-unit">PPM (Analog)</span>
+        </div>
+        <div id="gas-status" style="margin-top:10px; font-size:0.9em;">Không khí an toàn</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <label>Nhập góc mở Servo (0-180):</label>
+      <input type="number" id="angleInput" value="90" min="0" max="180">
+      
+      <div class="btn-group">
+        <button class="btn-start" onclick="controlLoop(true)">CHẠY LIÊN TỤC</button>
+        <button class="btn-stop" onclick="controlLoop(false)">DỪNG LẠI</button>
+      </div>
+      
+      <div id="status-msg" class="status-text">Đang chờ lệnh...</div>
+    </div>
+  </div>
+
+  <script>
+    // 1. Cập nhật cảm biến Gas
+    setInterval(() => {
+      fetch("/readGas").then(r => r.json()).then(data => {
+        let val = parseInt(data.val);
+        document.getElementById("gas").innerText = val;
+        
+        // Logic đổi màu cảnh báo
+        let box = document.getElementById("gas-display");
+        let status = document.getElementById("gas-status");
+        
+        if (val >= 300) { // Ngưỡng cảnh báo (tự chỉnh tùy cảm biến)
+          box.classList.add("danger-mode");
+          status.innerText = "⚠️ CẢNH BÁO: PHÁT HIỆN KHÍ GAS!";
+        } else {
+          box.classList.remove("danger-mode");
+          status.innerText = "✅ Không khí an toàn";
+        }
+      });
+    }, 500); // Cập nhật 0.5s/lần
+
+    // 2. Gửi lệnh Servo
+    function controlLoop(run) {
+      let msg = document.getElementById("status-msg");
+      let angle = document.getElementById("angleInput").value;
+
+      if(run) {
+        fetch("/setLoop?run=1&angle=" + angle).then(r => {
+          msg.innerHTML = "🔄 Đang chạy lặp: 0 ↔ " + angle + "°";
+          msg.style.color = "#28a745";
+        });
+      } else {
+        fetch("/setLoop?run=0").then(r => {
+          msg.innerText = "⛔ Đã dừng servo về 0°";
+          msg.style.color = "#dc3545";
+        });
+      }
+    }
   </script>
 </body>
 </html>
-)rawliteral";
+)=====";
 
-// Đọc giá trị cảm biến khí gas
-int readGasSensor() {
-  return analogRead(gasSensor);
+// ================= HÀM XỬ LÝ =================
+
+void handleReadGas() {
+  String json = "{";
+  json += "\"val\":\"" + String(gasValue) + "\"";
+  json += "}";
+  server.send(200, "application/json", json);
 }
 
-// Xử lý HTML
-String processor(const String &var) {
-  if (var == "GAS") {
-    return String(gasValue);
+void handleSetLoop() {
+  if (server.hasArg("run")) {
+    int r = server.arg("run").toInt();
+    
+    if (r == 1) {
+      isRunning = true;
+      if (server.hasArg("angle")) {
+        targetAngle = server.arg("angle").toInt();
+        targetAngle = constrain(targetAngle, 0, 180);
+      }
+      server.send(200, "text/plain", "Start");
+    } else {
+      isRunning = false;
+      myServo.write(0);
+      server.send(200, "text/plain", "Stop");
+    }
+  } else {
+    server.send(400, "text/plain", "Bad Request");
   }
-  return String();
 }
 
-void initWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    Serial.print('.');
-    delay(1000);
-  }
-  Serial.println("\nConnected to WiFi! IP Address: ");
-  Serial.println(WiFi.localIP());
-}
-
+// ================= SETUP =================
 void setup() {
-  // Khởi tạo Serial Monitor
-  Serial.begin(9600);
-
-  // Khởi tạo WiFi
-  initWiFi();
-
-  // Khởi tạo cảm biến và servo
-  pinMode(gasSensor, INPUT);
-  myServo.attach(servoPin);
+  Serial.begin(115200);
+  
+  // Cấu hình Servo với dải xung rộng (để quay đủ 180 độ)
+  myServo.attach(SERVO_PIN, 500, 2500); 
   myServo.write(0);
 
-  // Cấu hình Web Server
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", index_html, processor);
-  });
+  // Cấu hình chân Gas
+  pinMode(GAS_PIN, INPUT);
 
-  server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String jsonResponse = "{\"gas\":\"" + String(gasValue) + "\"}";
-    request->send(200, "application/json", jsonResponse);
-  });
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); 
+    Serial.print(".");
+  }
+  Serial.println("\nIP: " + WiFi.localIP().toString());
 
-  server.on("/", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (request->hasParam("angleMet", true) && request->hasParam("angleNotMet", true)) {
-      angleConditionMet = request->getParam("angleMet", true)->value().toInt();
-      angleConditionNotMet = request->getParam("angleNotMet", true)->value().toInt();
-      Serial.print("Updated angles: ");
-      Serial.print("Gas Detected: ");
-      Serial.print(angleConditionMet);
-      Serial.print(", No Gas Detected: ");
-      Serial.println(angleConditionNotMet);
-    }
-    request->send(200, "text/plain", "Settings updated");
-  });
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", index_html); });
+  server.on("/readGas", HTTP_GET, handleReadGas);
+  server.on("/setLoop", HTTP_GET, handleSetLoop);
 
   server.begin();
 }
 
+// ================= LOOP =================
 void loop() {
-  // Đọc giá trị cảm biến khí gas
-  gasValue = readGasSensor();
-  Serial.print("Gas Sensor Value:");
-  Serial.println(gasValue);
-  
-  // Điều khiển servo dựa trên giá trị cảm biến khí gas
-  if (gasValue > 120) { // Điều kiện phát hiện khí gas
-    myServo.write(angleConditionMet);
-  } else { // Không phát hiện khí gas
-    myServo.write(angleConditionNotMet);
+  server.handleClient();
+  unsigned long currentMillis = millis();
+
+  // 1. ĐỌC CẢM BIẾN (Liên tục cập nhật giá trị)
+  if (currentMillis - lastSensorRead >= sensorInterval) {
+    lastSensorRead = currentMillis;
+    gasValue = analogRead(GAS_PIN); // Đọc giá trị Analog (0 - 1024)
   }
-  delay(500);
-  myServo.write(0);
-  delay(500);
+
+  // 2. XỬ LÝ SERVO CHẠY VÒNG LẶP
+  if (isRunning) {
+    if (currentMillis - lastServoMove >= servoSpeed) {
+      lastServoMove = currentMillis;
+      
+      if (servoState) {
+        myServo.write(0); // Về 0
+        servoState = false; 
+      } else {
+        myServo.write(targetAngle); // Lên góc cài đặt
+        servoState = true;
+      }
+    }
+  }
 }
